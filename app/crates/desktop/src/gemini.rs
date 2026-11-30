@@ -56,7 +56,7 @@ impl Gemini {
                 let low = text.to_lowercase();
                 (status == 429 && (low.contains("perday") || low.contains("per day"))) || status == 404 || text.contains("NOT_FOUND")
             };
-            match llm::send_with_retries("Gemini", &model, true, notice, &mut send, &unavailable) {
+            match llm::send_with_retries("Gemini", &model, true, key, notice, &mut send, &unavailable) {
                 Outcome::Answer(v, secs) => {
                     llm::record_use(&mut self.used, &model);
                     // A safety block arrives as HTTP 200 with no text: stop with a clear reason
@@ -102,10 +102,10 @@ fn body(prompt: &Prompt, user: &str) -> Value {
 pub fn check_key(key: &str) -> Result<(), String> {
     match llm::read(llm::agent(20).get(format!("{BASE}?pageSize=1")).header("x-goog-api-key", key).call()) {
         (200, _) => Ok(()),
-        (400 | 401 | 403, text) => Err(format!("Google rejected this key: {}", api_message(&text))),
+        (400 | 401 | 403, text) => Err(format!("Google rejected this key: {}", api_message(&text, key))),
         (429, _) => Ok(()), // valid key, just out of quota right now
-        (0, text) => Err(format!("Could not reach Google to check the key ({}).", api_message(&text))),
-        (s, text) => Err(format!("Could not check the key (HTTP {s}: {}).", api_message(&text))),
+        (0, text) => Err(format!("Could not reach Google to check the key ({}).", api_message(&text, key))),
+        (s, text) => Err(format!("Could not check the key (HTTP {s}: {}).", api_message(&text, key))),
     }
 }
 
@@ -122,7 +122,7 @@ pub fn list_models(key: &str) -> Result<Vec<String>, String> {
         }
         let (status, text) = llm::read(req.call());
         if status != 200 {
-            return Err(llm::list_error("Google Gemini", status, &text));
+            return Err(llm::list_error("Google Gemini", status, &text, key));
         }
         let v: Value = serde_json::from_str(&text).map_err(|_| "Google sent an unreadable model list.".to_string())?;
         ids.extend(parse_model_ids(&v));

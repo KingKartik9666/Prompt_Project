@@ -139,7 +139,7 @@ impl Anthropic {
             }
             read(req.send_json(&body))
         };
-        match send_with_retries(label, &self.model, false, notice, &mut send, &|_, _| false) {
+        match send_with_retries(label, &self.model, false, key, notice, &mut send, &|_, _| false) {
             Outcome::Answer(v, secs) => {
                 let served = v.get("model").and_then(Value::as_str).unwrap_or(&self.model).to_string();
                 let text = parse(&v)?;
@@ -167,7 +167,7 @@ fn get_models(agent: &ureq::Agent, preset: &Preset, key: &str, query: &[(&str, &
 /// Key check: listing one model is free. 200 means the key is valid.
 pub fn check_key(preset: &Preset, key: &str) -> Result<(), String> {
     let (status, text) = get_models(&super::agent(20), preset, key, &[("limit", "1")]);
-    key_check_result(preset.label, status, &text)
+    key_check_result(preset.label, status, &text, key)
 }
 
 /// Every model id, following `has_more` / `after_id` pagination (limit 1..=1000 per page).
@@ -183,7 +183,7 @@ pub fn list_models(preset: &Preset, key: &str) -> Result<Vec<String>, String> {
         }
         let (status, text) = get_models(&agent, preset, key, &query);
         if status != 200 {
-            return Err(list_error(preset.label, status, &text));
+            return Err(list_error(preset.label, status, &text, key));
         }
         let v: Value = serde_json::from_str(&text).map_err(|_| format!("{label} sent an unreadable model list."))?;
         ids.extend(super::openai::parse_model_ids(&v));

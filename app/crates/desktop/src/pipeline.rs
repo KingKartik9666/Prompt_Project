@@ -34,9 +34,14 @@ pub fn run(
         )?;
         let (route, clean) = parse_json(&raw);
         // Same test as workflow.py's `if not route`: an empty object counts as no answer.
+        // It is an error, not a final answer: the UI shows every final message under
+        // "Not a quantum-algorithm question", which would mislabel a valid question.
         let Some(Value::Object(route)) = route.filter(truthy) else {
             ev("stage", json!({"stage": "route", "state": "error"}));
-            return Ok(Some("The router's answer was not valid JSON. Please try again.".into()));
+            for s in ["explain", "verify", "practice"] {
+                ev("stage", json!({"stage": s, "state": "skipped"}));
+            }
+            return Err("The router's answer was not valid JSON. Please try again.".into());
         };
         let in_scope = route.get("in_scope").is_some_and(truthy);
         // workflow.py passes a missing algorithm through json.dumps → "null".
@@ -84,7 +89,9 @@ pub fn run(
             let (expl, clean) = parse_json(&raw);
             let expl = expl.filter(truthy);
             explanation = expl.clone().unwrap_or_else(|| Value::String(raw.clone()));
-            ev("explanation", json!({"attempt": attempt, "data": explanation, "clean": clean, "seconds": t}));
+            // `explanation` (P4) and `expl_text` (P3) stay exactly what workflow.py sends; only
+            // the copy shown in the UI falls back to the model's text when there are no steps.
+            ev("explanation", json!({"attempt": attempt, "data": shown_explanation(expl.as_ref(), &raw), "clean": clean, "seconds": t}));
             ev("stage", json!({"stage": "explain", "state": "done", "attempt": attempt}));
 
             let Some(algo) = &algo else {
@@ -145,4 +152,30 @@ pub fn run(
 
 fn ev_notice(ev: &mut impl FnMut(&str, Value), message: String) {
     ev("notice", json!({"message": message}));
+}
+
+/// What the UI gets as the explanation: the parsed object when it has a non-empty `steps` list
+/// (the UI renders it as a step deck), otherwise the model's raw text, which the UI shows as plain
+/// text. An object without steps would render as an empty deck reading "1 of 0".
+fn shown_explanation(parsed: Option<&Value>, raw: &str) -> Value {
+    match parsed {
+        Some(v) if v.get("steps").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) => v.clone(),
+        _ => Value::String(raw.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_explanation;
+    use serde_json::json;
+
+    #[test]
+    fn explanation_without_steps_is_shown_as_text() {
+        let with_steps = json!({"steps": [{"title": "H on q0"}], "summary": "s"});
+        assert_eq!(shown_explanation(Some(&with_steps), "raw"), with_steps);
+        for parsed in [json!({"summary": "no steps"}), json!({"steps": []}), json!({"steps": "one"}), json!([1, 2])] {
+            assert_eq!(shown_explanation(Some(&parsed), "raw text"), json!("raw text"), "{parsed}");
+        }
+        assert_eq!(shown_explanation(None, "not json"), json!("not json"));
+    }
 }

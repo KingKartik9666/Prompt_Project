@@ -23,9 +23,19 @@ use tao::window::{Icon, WindowBuilder};
 use wry::WebViewBuilder;
 use wry::http::{Request, Response, header::CONTENT_TYPE};
 
+// `allow_missing`: the crate (and its tests) compile before build.ps1 has produced the UI;
+// build.rs warns when a release build would embed no UI.
 #[derive(Embed)]
 #[folder = "../ui/dist/"]
+#[allow_missing = true]
 struct Assets;
+
+/// Strict CSP: only our own embedded files. wasm needs 'wasm-unsafe-eval'; no inline script is
+/// allowed (index.html loads boot.js as a module). Inline styles stay: Leptos sets style attributes.
+const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'";
+
+/// Shown instead of a bare "not found" when the exe was built without the UI.
+const NO_UI: &str = "<!doctype html><meta charset=utf-8><title>Quantum Explainer</title><body style=\"font:16px system-ui;color:#ddd;background:#121318;padding:2em\"><h1>The interface was not built into this app</h1><p>Build it with <code>.\\build.ps1</code>, which compiles the interface before the app.</p>";
 
 enum UserEvent {
     /// JSON event for the UI (delivered to `window.__qe`).
@@ -57,12 +67,14 @@ fn serve(req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
         Some(file) => Response::builder()
             .header(CONTENT_TYPE, mime(path))
             .header("Cache-Control", "no-cache")
-            // Strict CSP: only our own embedded files; wasm needs 'wasm-unsafe-eval'.
-            .header(
-                "Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'",
-            )
+            .header("Content-Security-Policy", CSP)
             .body(file.data)
+            .unwrap(),
+        None if path == "index.html" => Response::builder()
+            .status(404)
+            .header(CONTENT_TYPE, mime(path))
+            .header("Content-Security-Policy", CSP)
+            .body(Cow::Borrowed(NO_UI.as_bytes()))
             .unwrap(),
         None => Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
     }
@@ -116,9 +128,27 @@ fn status() -> Value {
 }
 
 /// Which provider a pasted key is for: the UI's explicit choice, else an unambiguous key prefix.
+/// A choice that contradicts an unambiguous prefix is refused here, before the key check, so a
+/// key is never sent to another company's API (the dropdown keeps its last choice between saves).
 fn key_provider(requested: Option<&str>, key: &str) -> Result<&'static llm::Preset, (String, bool)> {
     if let Some(id) = requested.filter(|s| !s.is_empty()) {
-        return llm::preset(id).ok_or_else(|| ("Unknown provider. Choose one from the list.".to_string(), true));
+        let chosen = llm::preset(id).ok_or_else(|| ("Unknown provider. Choose one from the list.".to_string(), true))?;
+        if let llm::Detected::Provider(d) = llm::detect_provider(key) {
+            if d != chosen.id {
+                let d = llm::preset(d).expect("detected providers exist");
+                // The UI adds "Choose the provider above." when needs_provider is set.
+                return Err((
+                    format!(
+                        "This looks like a key for {}, but {} is selected. It was not sent anywhere.",
+                        llm::short_name(d.label),
+                        llm::short_name(chosen.label)
+                    ),
+                    true,
+                ));
+            }
+        }
+        // Shared ("sk-") and unknown prefixes follow the explicit choice.
+        return Ok(chosen);
     }
     match llm::detect_provider(key) {
         llm::Detected::Provider(id) => Ok(llm::preset(id).expect("detected providers exist")),
@@ -130,6 +160,15 @@ fn key_provider(requested: Option<&str>, key: &str) -> Result<&'static llm::Pres
             Err(("The app can't tell which provider this key belongs to. Choose the provider, then save it again.".into(), true))
         }
     }
+}
+
+/// Longest question accepted, in characters. The question is sent in up to three paid prompts
+/// (router, explainer, one repair), each retried when busy, so a huge paste is refused here,
+/// before anything is sent. The UI's textarea limit should match.
+const MAX_QUESTION_CHARS: usize = 2000;
+
+fn question_too_long(question: &str) -> bool {
+    question.chars().count() > MAX_QUESTION_CHARS
 }
 
 /// The provider a message names, or the active one when it names none. An unknown id gives
@@ -265,6 +304,11 @@ fn handle_ipc(body: &str, proxy: &EventLoopProxy<UserEvent>, prompts: &Arc<promp
             if question.is_empty() {
                 return;
             }
+            if question_too_long(&question) {
+                let message = format!("Please keep the question under {MAX_QUESTION_CHARS} characters.");
+                send(json!({"type": "error", "id": id, "message": message}));
+                return;
+            }
             let proxy = proxy.clone();
             let prompts = Arc::clone(prompts);
             std::thread::spawn(move || {
@@ -319,7 +363,12 @@ fn data_dir() -> Option<std::path::PathBuf> {
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| fatal(&format!("Something went wrong and the app has to close.\n\n{info}"))));
+    // Only the panic message: its location is a source path (for a dependency, one inside the
+    // build account's user folder), which means nothing to a learner.
+    std::panic::set_hook(Box::new(|info| {
+        let what = info.payload_as_str().unwrap_or("Unexpected internal error.");
+        fatal(&format!("Something went wrong and the app has to close.\n\n{what}"))
+    }));
     if let Err(e) = run() {
         fatal(&format!(
             "The window could not start.\n\n{e}\n\nQuantum Explainer needs the Microsoft Edge WebView2 Runtime (included with Windows 11)."
@@ -374,7 +423,10 @@ fn run() -> wry::Result<()> {
             .with_https_scheme(true) // https://app.localhost → secure context (WebGPU etc.)
             .with_theme(Theme::Dark)
             .with_scroll_bar_style(ScrollBarStyle::FluentOverlay) // Windows 11 overlay scrollbars
-            .with_default_context_menus(cfg!(debug_assertions));
+            .with_default_context_menus(cfg!(debug_assertions))
+            // F5 / Ctrl+R / Ctrl+P / Ctrl+F belong to a browser, not this app: a reload mid-run
+            // would orphan the running question. Dev builds keep them (F5 picks up a rebuilt UI).
+            .with_browser_accelerator_keys(cfg!(debug_assertions));
     }
     let webview = builder
         .with_url("app://localhost/")
@@ -411,13 +463,26 @@ fn run() -> wry::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::key_provider;
+    use super::{MAX_QUESTION_CHARS, key_provider, question_too_long};
+
+    #[test]
+    fn question_length_is_counted_in_characters() {
+        assert!(!question_too_long(&"q".repeat(MAX_QUESTION_CHARS)));
+        assert!(question_too_long(&"q".repeat(MAX_QUESTION_CHARS + 1)));
+        // ψ is two bytes: the limit is on characters, not bytes.
+        assert!(!question_too_long(&"ψ".repeat(MAX_QUESTION_CHARS)));
+        assert!(question_too_long(&"ψ".repeat(MAX_QUESTION_CHARS + 1)));
+    }
 
     #[test]
     fn save_key_provider_resolution() {
-        // An explicit provider always wins over the prefix.
+        // An explicit provider decides for shared ("sk-") prefixes...
         assert_eq!(key_provider(Some("deepseek"), "sk-abcdefghijklmnopqrstuvwxyz").unwrap().id, "deepseek");
-        assert_eq!(key_provider(Some("openai"), "AIza-placeholder-not-a-key").unwrap().id, "openai");
+        assert_eq!(key_provider(Some("anthropic"), "sk-ant-api03-abcdefghijklmnop").unwrap().id, "anthropic");
+        // ...but a prefix that names another provider is refused, so the key is never sent there.
+        let (msg, needs) = key_provider(Some("openai"), "AIza-placeholder-not-a-key").unwrap_err();
+        assert!(needs && msg.contains("Google Gemini") && msg.contains("OpenAI"), "{msg}");
+        assert!(key_provider(Some("openai"), "sk-ant-api03-abcdefghijklmnop").is_err());
         // Otherwise only unambiguous prefixes are routed.
         assert_eq!(key_provider(None, "sk-ant-api03-abcdefghijklmnop").unwrap().id, "anthropic");
         assert_eq!(key_provider(Some(""), "sk-or-v1-abcdefghijklmnop").unwrap().id, "openrouter");

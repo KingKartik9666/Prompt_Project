@@ -46,6 +46,12 @@ pub fn reduced_motion() -> bool {
 
 /// Run `update` inside a same-document View Transition (Chromium), so the DOM change animates.
 /// The promise resolves on the next macrotask, after Leptos has applied the update.
+///
+/// Only the short fade between the old and new snapshots runs inside the transition: while one runs,
+/// Chromium sends every click and wheel to <html>. The slow rise-in of the new screen runs on the
+/// live element instead (app.css, `:root[data-nav]`), so it stays clickable and scrollable. The
+/// attribute flips between "a" and "b" on every change, which restarts that animation even when
+/// Leptos rebuilds the screen in place (one topic page to another keeps its <article>).
 pub fn view_transition(update: impl FnOnce() + 'static) {
     let doc = web_sys::window().and_then(|w| w.document()).expect("document");
     let start = js_sys::Reflect::get(&doc, &"startViewTransition".into()).ok().filter(|f| f.is_function());
@@ -55,6 +61,11 @@ pub fn view_transition(update: impl FnOnce() + 'static) {
     };
     let mut update = Some(update);
     let cb = Closure::once_into_js(move || {
+        // The old snapshot is already captured here, so the flip never shows on the outgoing screen.
+        if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
+            let next = if root.get_attribute("data-nav").as_deref() == Some("a") { "b" } else { "a" };
+            let _ = root.set_attribute("data-nav", next);
+        }
         if let Some(f) = update.take() {
             f();
         }

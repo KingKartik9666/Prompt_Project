@@ -1,6 +1,6 @@
-target/
+/target/
+/target-*/
 .tools/
 crates/ui/dist/
 .taste-skill/
 .env
-target-*/

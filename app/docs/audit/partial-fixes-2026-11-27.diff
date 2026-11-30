@@ -1,0 +1,1264 @@
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/build.rs b/crates/desktop/build.rs
+index e936686..6214a3f 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/build.rs
++++ b/crates/desktop/build.rs
+@@ -1,9 +1,15 @@
+-// rust-embed needs the UI folder to exist at compile time. On a fresh clone (before build.ps1 has
+-// produced the WebAssembly bundle) create it, so `cargo test -p desktop` still compiles.
++// The UI (crates/ui/dist) is produced by build.ps1, not by cargo. main.rs embeds it with
++// `allow_missing`, so the crate and its tests compile without it; this script only makes a release
++// build that would ship without the UI say so, instead of silently producing an exe that shows
++// "interface not built". Nothing is written outside OUT_DIR.
+ fn main() {
+     let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
+-    if !dist.exists() {
+-        let _ = std::fs::create_dir_all(&dist);
++    // Debug builds read dist from disk at run time (rust-embed), so only release builds embed it.
++    let release = std::env::var("PROFILE").is_ok_and(|p| p == "release");
++    if release && !["index.html", "ui_bg.wasm"].iter().all(|f| dist.join(f).is_file()) {
++        println!(
++            "cargo:warning=crates/ui/dist is missing the built UI (index.html / ui_bg.wasm); this exe will show only \"interface not built\". Build with .\\build.ps1"
++        );
+     }
+     println!("cargo:rerun-if-changed=../ui/dist");
+ }
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/config.rs b/crates/desktop/src/config.rs
+index db7c948..baa1fe6 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/config.rs
++++ b/crates/desktop/src/config.rs
+@@ -4,7 +4,8 @@
+ //! Keys: Windows Credential Manager (service `QuantumExplainer`, account `<provider>_api_key`;
+ //! Gemini keeps `gemini_api_key`, so keys saved by earlier versions still work) → the provider's
+ //! environment variable (e.g. `ANTHROPIC_API_KEY`) → a `.env` file in the executable's folder or
+-//! any parent (developer convenience, same as the prototype).
++//! any parent folder below the drive root (developer convenience, same as the prototype). The
++//! working directory is never searched.
+ //!
+ //! Choices: `%LOCALAPPDATA%\QuantumExplainer\settings.json` holds the active provider and the
+ //! model chosen per provider. It never contains a key.
+@@ -65,24 +66,20 @@ pub fn write_stored(s: &Stored) -> Result<(), String> {
+     std::fs::rename(&tmp, &path).map_err(|e| format!("Could not save settings: {e}"))
+ }
+ 
++/// The `.env` fallback: the first readable `.env` in the executable's folder or a parent of it.
++/// The working directory is not searched: starting the exe from a terminal inside another
++/// project must not quietly pick up (and bill) that project's keys.
+ fn dotenv() -> Vec<(String, String)> {
+-    let mut starts: Vec<PathBuf> = Vec::new();
+-    if let Ok(exe) = std::env::current_exe() {
+-        if let Some(d) = exe.parent() {
+-            starts.push(d.to_path_buf());
+-        }
+-    }
+-    if let Ok(cwd) = std::env::current_dir() {
+-        starts.push(cwd);
+-    }
+-    for start in starts {
+-        for dir in start.ancestors() {
+-            if let Some(v) = read_env_file(&dir.join(".env")) {
+-                return v;
+-            }
+-        }
+-    }
+-    Vec::new()
++    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
++    exe.parent()
++        .and_then(|start| env_dirs(start).find_map(|dir| read_env_file(&dir.join(".env"))))
++        .unwrap_or_default()
++}
++
++/// `start` and its parents, without the drive root: a root such as `K:\` on a data drive is
++/// often writable by every local account, so a `.env` planted there must not be read.
++fn env_dirs(start: &Path) -> impl Iterator<Item = &Path> {
++    start.ancestors().filter(|dir| dir.parent().is_some())
+ }
+ 
+ fn read_env_file(p: &Path) -> Option<Vec<(String, String)>> {
+@@ -139,25 +136,27 @@ impl Config {
+     }
+ 
+     /// The model for a provider: the learner's choice, else (Gemini) GEMINI_MODEL, else the default.
++    /// Ids from settings.json, the environment or .env pass the same check as a model chosen in
++    /// the UI (they end up in the Gemini URL path); one that fails is skipped.
+     pub fn model(&self, preset: &Preset) -> String {
+-        if let Some(m) = self.stored.models.get(preset.id).filter(|m| !m.trim().is_empty()) {
++        if let Some(m) = self.stored.models.get(preset.id).filter(|m| check_model_id(m).is_ok()) {
+             return m.clone();
+         }
+         if preset.kind == Kind::Gemini {
+-            if let Some(m) = self.lookup("GEMINI_MODEL") {
++            if let Some(m) = self.lookup("GEMINI_MODEL").filter(|m| check_model_id(m).is_ok()) {
+                 return m;
+             }
+         }
+         preset.default_model.to_string()
+     }
+ 
+-    /// Gemini's fallback chain (GEMINI_FALLBACKS, comma-separated).
++    /// Gemini's fallback chain (GEMINI_FALLBACKS, comma-separated; invalid ids are skipped).
+     pub fn fallbacks(&self) -> Vec<String> {
+         self.lookup("GEMINI_FALLBACKS")
+             .unwrap_or_else(|| DEFAULT_FALLBACKS.into())
+             .split(',')
+             .map(|s| s.trim().to_string())
+-            .filter(|s| !s.is_empty())
++            .filter(|s| check_model_id(s).is_ok())
+             .collect()
+     }
+ 
+@@ -271,6 +270,47 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn dotenv_searches_parents_but_not_the_drive_root() {
++        let dirs: Vec<&Path> = env_dirs(Path::new(r"K:\Prompt\app\target\release")).collect();
++        assert_eq!(dirs.last(), Some(&Path::new(r"K:\Prompt")));
++        assert_eq!(dirs.len(), 4);
++        assert_eq!(env_dirs(Path::new(r"K:\")).count(), 0);
++        // The first .env above the exe folder wins (here two levels up).
++        let base = std::env::temp_dir().join(format!("qe-dotenv-test-{}", std::process::id()));
++        let exe_dir = base.join("app").join("target");
++        std::fs::create_dir_all(&exe_dir).unwrap();
++        std::fs::write(base.join(".env"), "# comment\nGEMINI_MODEL = \"from-test\"\n").unwrap();
++        let found = env_dirs(&exe_dir).find_map(|d| read_env_file(&d.join(".env")));
++        let _ = std::fs::remove_dir_all(&base);
++        assert_eq!(found, Some(vec![("GEMINI_MODEL".to_string(), "from-test".to_string())]));
++    }
++
++    #[test]
++    fn model_ids_from_env_and_settings_are_checked() {
++        // GEMINI_MODEL / GEMINI_FALLBACKS end up in the Gemini URL path, like a model chosen in the UI.
++        let gemini = llm::default_preset();
++        let c = Config {
++            stored: Stored::default(),
++            env: vec![
++                ("GEMINI_MODEL".into(), "x?y".into()),
++                ("GEMINI_FALLBACKS".into(), "gemini-ok-1, bad model, ../x,gemini-ok-2".into()),
++            ],
++        };
++        // A real environment variable would win over the .env values used here.
++        if std::env::var_os("GEMINI_MODEL").is_none() {
++            assert_eq!(c.model(gemini), DEFAULT_GEMINI_MODEL);
++        }
++        if std::env::var_os("GEMINI_FALLBACKS").is_none() {
++            assert_eq!(c.fallbacks(), vec!["gemini-ok-1", "gemini-ok-2"]);
++        }
++        // A hand-edited settings.json is checked too.
++        let openai = llm::preset("openai").unwrap();
++        let mut c = Config { stored: Stored::default(), env: Vec::new() };
++        c.stored.models.insert("openai".into(), "x#y".into());
++        assert_eq!(c.model(openai), openai.default_model);
++    }
++
+     #[test]
+     fn stored_model_wins_over_default() {
+         let preset = llm::preset("openai").unwrap();
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/gemini.rs b/crates/desktop/src/gemini.rs
+index 14d430a..7572c26 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/gemini.rs
++++ b/crates/desktop/src/gemini.rs
+@@ -56,7 +56,7 @@ impl Gemini {
+                 let low = text.to_lowercase();
+                 (status == 429 && (low.contains("perday") || low.contains("per day"))) || status == 404 || text.contains("NOT_FOUND")
+             };
+-            match llm::send_with_retries("Gemini", &model, true, notice, &mut send, &unavailable) {
++            match llm::send_with_retries("Gemini", &model, true, key, notice, &mut send, &unavailable) {
+                 Outcome::Answer(v, secs) => {
+                     llm::record_use(&mut self.used, &model);
+                     // A safety block arrives as HTTP 200 with no text: stop with a clear reason
+@@ -102,10 +102,10 @@ fn body(prompt: &Prompt, user: &str) -> Value {
+ pub fn check_key(key: &str) -> Result<(), String> {
+     match llm::read(llm::agent(20).get(format!("{BASE}?pageSize=1")).header("x-goog-api-key", key).call()) {
+         (200, _) => Ok(()),
+-        (400 | 401 | 403, text) => Err(format!("Google rejected this key: {}", api_message(&text))),
++        (400 | 401 | 403, text) => Err(format!("Google rejected this key: {}", api_message(&text, key))),
+         (429, _) => Ok(()), // valid key, just out of quota right now
+-        (0, text) => Err(format!("Could not reach Google to check the key ({}).", api_message(&text))),
+-        (s, text) => Err(format!("Could not check the key (HTTP {s}: {}).", api_message(&text))),
++        (0, text) => Err(format!("Could not reach Google to check the key ({}).", api_message(&text, key))),
++        (s, text) => Err(format!("Could not check the key (HTTP {s}: {}).", api_message(&text, key))),
+     }
+ }
+ 
+@@ -122,7 +122,7 @@ pub fn list_models(key: &str) -> Result<Vec<String>, String> {
+         }
+         let (status, text) = llm::read(req.call());
+         if status != 200 {
+-            return Err(llm::list_error("Google Gemini", status, &text));
++            return Err(llm::list_error("Google Gemini", status, &text, key));
+         }
+         let v: Value = serde_json::from_str(&text).map_err(|_| "Google sent an unreadable model list.".to_string())?;
+         ids.extend(parse_model_ids(&v));
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/anthropic.rs b/crates/desktop/src/llm/anthropic.rs
+index 27d03ed..3fa5611 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/anthropic.rs
++++ b/crates/desktop/src/llm/anthropic.rs
+@@ -139,7 +139,7 @@ impl Anthropic {
+             }
+             read(req.send_json(&body))
+         };
+-        match send_with_retries(label, &self.model, false, notice, &mut send, &|_, _| false) {
++        match send_with_retries(label, &self.model, false, key, notice, &mut send, &|_, _| false) {
+             Outcome::Answer(v, secs) => {
+                 let served = v.get("model").and_then(Value::as_str).unwrap_or(&self.model).to_string();
+                 let text = parse(&v)?;
+@@ -167,7 +167,7 @@ fn get_models(agent: &ureq::Agent, preset: &Preset, key: &str, query: &[(&str, &
+ /// Key check: listing one model is free. 200 means the key is valid.
+ pub fn check_key(preset: &Preset, key: &str) -> Result<(), String> {
+     let (status, text) = get_models(&super::agent(20), preset, key, &[("limit", "1")]);
+-    key_check_result(preset.label, status, &text)
++    key_check_result(preset.label, status, &text, key)
+ }
+ 
+ /// Every model id, following `has_more` / `after_id` pagination (limit 1..=1000 per page).
+@@ -183,7 +183,7 @@ pub fn list_models(preset: &Preset, key: &str) -> Result<Vec<String>, String> {
+         }
+         let (status, text) = get_models(&agent, preset, key, &query);
+         if status != 200 {
+-            return Err(list_error(preset.label, status, &text));
++            return Err(list_error(preset.label, status, &text, key));
+         }
+         let v: Value = serde_json::from_str(&text).map_err(|_| format!("{label} sent an unreadable model list."))?;
+         ids.extend(super::openai::parse_model_ids(&v));
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/mod.rs b/crates/desktop/src/llm/mod.rs
+index 9305dfc..f535180 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/mod.rs
++++ b/crates/desktop/src/llm/mod.rs
+@@ -224,8 +224,9 @@ pub enum Detected {
+ /// `sk-or-` openrouter.ai/docs/api/reference/authentication; `AIza` the example key on
+ /// docs.cloud.google.com/docs/authentication/api-keys; `gsk_` console.groq.com/docs/
+ /// production-readiness/security-onboarding (example key); `xai-` docs.x.ai/developers/
+-/// rest-api-reference/management/auth (example key). Detection only routes a key; it never
+-/// rejects one, and an explicit provider from the UI always wins.
++/// rest-api-reference/management/auth (example key). Detection never rejects a key on its own:
++/// an explicit provider from the UI decides for shared and unknown prefixes, but a choice that
++/// contradicts one of these prefixes is refused before the key is sent (`key_provider` in main.rs).
+ pub fn detect_provider(key: &str) -> Detected {
+     let key = key.trim();
+     let table: [(&str, &str); 5] = [
+@@ -258,10 +259,15 @@ pub fn scrub(text: &str, key: &str) -> String {
+ 
+ /// HTTP agent shared by every provider: the OS TLS stack (SChannel) with the OS certificate store,
+ /// and HTTP error statuses returned as values so the caller can read the error body.
++/// Redirects are never followed: ureq strips only `Authorization` on a cross-host redirect, so
++/// `x-api-key` / `x-goog-api-key` would travel to whatever host a `Location` names (even over
++/// http). No provider endpoint redirects, so a 3xx is reported as an error. https only, always.
+ pub fn agent(timeout_secs: u64) -> ureq::Agent {
+     let config = ureq::Agent::config_builder()
+         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
+         .http_status_as_error(false)
++        .max_redirects(0)
++        .https_only(true)
+         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+         .build();
+     ureq::Agent::new_with_config(config)
+@@ -283,12 +289,14 @@ pub fn read(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u
+ }
+ 
+ /// Short, single-line error message. Google, Anthropic and OpenAI-style APIs all put it at
+-/// `error.message`; anything else is shown as-is, truncated.
+-pub fn api_message(text: &str) -> String {
++/// `error.message`; anything else is shown as-is, truncated. The key is scrubbed first: once the
++/// text is cut, a key split by the cut could no longer be found and its first part would remain.
++pub fn api_message(text: &str, key: &str) -> String {
+     let m = serde_json::from_str::<Value>(text)
+         .ok()
+         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(String::from))
+         .unwrap_or_else(|| text.to_string());
++    let m = scrub(&m, key);
+     let one_line = m.split_whitespace().collect::<Vec<_>>().join(" ");
+     one_line.chars().take(140).collect()
+ }
+@@ -310,11 +318,12 @@ pub enum Outcome {
+ 
+ /// Send one request with retries and the UI notices the Gemini client always had, for any provider.
+ /// `send` performs one attempt; `unavailable` says whether an error means "this model is gone".
+-/// `more_models` only changes the wording of the final notice.
++/// `more_models` only changes the wording of the final notice; `key` is scrubbed from messages.
+ pub fn send_with_retries(
+     label: &str,
+     model: &str,
+     more_models: bool,
++    key: &str,
+     notice: &mut dyn FnMut(String),
+     send: &mut dyn FnMut() -> (u16, String),
+     unavailable: &dyn Fn(u16, &str) -> bool,
+@@ -337,7 +346,7 @@ pub fn send_with_retries(
+                 }
+             }
+         }
+-        let msg = api_message(&text);
++        let msg = api_message(&text, key);
+         last = if status == 0 { format!("network: {msg}") } else { format!("HTTP {status}: {msg}") };
+         if unavailable(status, &text) {
+             notice(format!("{model} unavailable ({last}); switching model"));
+@@ -460,26 +469,26 @@ pub fn short_name(label: &str) -> &str {
+     label.split(" (").next().unwrap_or(label)
+ }
+ 
+-/// Shared wording for a key check that got an HTTP answer.
+-pub fn key_check_result(label: &str, status: u16, text: &str) -> Result<(), String> {
++/// Shared wording for a key check that got an HTTP answer (`key` is scrubbed from the body).
++pub fn key_check_result(label: &str, status: u16, text: &str, key: &str) -> Result<(), String> {
+     let label = short_name(label);
+     match status {
+         200 => Ok(()),
+         429 => Ok(()), // a valid key that is rate-limited right now
+         401 | 403 => Err(format!("That key was rejected by {label} ({status}).")),
+-        0 => Err(format!("Could not reach {label} to check the key ({}).", api_message(text))),
+-        s => Err(format!("Could not check the key with {label} (HTTP {s}: {}).", api_message(text))),
++        0 => Err(format!("Could not reach {label} to check the key ({}).", api_message(text, key))),
++        s => Err(format!("Could not check the key with {label} (HTTP {s}: {}).", api_message(text, key))),
+     }
+ }
+ 
+-/// Shared wording for a model-list request that did not return 200.
+-pub fn list_error(label: &str, status: u16, text: &str) -> String {
++/// Shared wording for a model-list request that did not return 200 (`key` is scrubbed from the body).
++pub fn list_error(label: &str, status: u16, text: &str, key: &str) -> String {
+     let label = short_name(label);
+     match status {
+         401 | 403 => format!("{label} rejected the saved key ({status}). Save a new key and try again."),
+         429 => format!("{label} is rate-limiting this key right now (429). Try again in a minute."),
+-        0 => format!("Could not reach {label} to load the model list ({}).", api_message(text)),
+-        s => format!("Could not load the model list from {label} (HTTP {s}: {}).", api_message(text)),
++        0 => format!("Could not reach {label} to load the model list ({}).", api_message(text, key)),
++        s => format!("Could not load the model list from {label} (HTTP {s}: {}).", api_message(text, key)),
+     }
+ }
+ 
+@@ -539,12 +548,45 @@ mod tests {
+         assert!(!msg.contains("SECRET") && msg.ends_with("…wxyz"), "{msg}");
+     }
+ 
++    /// No 8-character piece of `key` appears in `text`.
++    fn no_piece_of(key: &str, text: &str) -> bool {
++        let k: Vec<char> = key.chars().collect();
++        k.windows(8).all(|w| !text.contains(&w.iter().collect::<String>()))
++    }
++
++    #[test]
++    fn keys_are_scrubbed_before_the_message_is_shortened() {
++        // A key echoed late in an error, or one longer than the 140-character cut, must not
++        // survive in part.
++        let key = format!("sk-ant-api03-{}-wxyz", "0123456789abcdefghij".repeat(10));
++        let late = format!(r#"{{"error": {{"message": "{} invalid x-api-key {key}"}}}}"#, "filler ".repeat(14));
++        let long = format!(r#"{{"error": {{"message": "invalid x-api-key {key}"}}}}"#);
++        for body in [late, long] {
++            let shown = api_message(&body, &key);
++            assert!(no_piece_of(&key, &shown) && shown.contains("invalid x-api-key"), "{shown}");
++            // The same holds for the wording built on top of it.
++            let check = key_check_result("Anthropic (Claude)", 500, &body, &key).unwrap_err();
++            assert!(no_piece_of(&key, &check), "{check}");
++            assert!(no_piece_of(&key, &list_error("Anthropic (Claude)", 0, &body, &key)));
++        }
++        // A non-JSON body is scrubbed as well.
++        assert!(no_piece_of(&key, &api_message(&format!("bad key {key}"), &key)));
++    }
++
++    #[test]
++    fn agent_follows_no_redirects_and_only_https() {
++        // A redirect would carry x-api-key / x-goog-api-key to whatever host it names.
++        let a = agent(1);
++        assert_eq!(a.config().max_redirects(), 0);
++        assert!(a.config().https_only());
++    }
++
+     #[test]
+     fn key_check_wording() {
+-        assert_eq!(key_check_result("Anthropic (Claude)", 401, ""), Err("That key was rejected by Anthropic (401).".into()));
++        assert_eq!(key_check_result("Anthropic (Claude)", 401, "", "k"), Err("That key was rejected by Anthropic (401).".into()));
+         assert_eq!(short_name("Moonshot AI (Kimi)"), "Moonshot AI");
+         assert_eq!(short_name("OpenAI"), "OpenAI");
+-        assert!(key_check_result("X", 200, "").is_ok());
+-        assert!(key_check_result("X", 429, "").is_ok());
++        assert!(key_check_result("X", 200, "", "k").is_ok());
++        assert!(key_check_result("X", 429, "", "k").is_ok());
+     }
+ }
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/openai.rs b/crates/desktop/src/llm/openai.rs
+index 9c7109b..e66c267 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/llm/openai.rs
++++ b/crates/desktop/src/llm/openai.rs
+@@ -94,7 +94,7 @@ impl OpenAiCompat {
+         let label = short_name(self.preset.label);
+         let (agent, auth) = (&self.agent, format!("Bearer {}", self.key));
+         let mut send = || read(agent.post(&url).header("Authorization", &auth).send_json(&body));
+-        match send_with_retries(label, &self.model, false, notice, &mut send, &|_, _| false) {
++        match send_with_retries(label, &self.model, false, &self.key, notice, &mut send, &|_, _| false) {
+             Outcome::Answer(v, secs) => {
+                 let text = parse(&v, label)?;
+                 // Routers (OpenRouter) report the model that actually served the request.
+@@ -124,7 +124,7 @@ pub fn check_key(preset: &'static Preset, key: &str) -> Result<(), String> {
+         let body = body(&probe, "Reply with OK.", preset.default_model);
+         read(agent.post(format!("{}/chat/completions", preset.base)).header("Authorization", format!("Bearer {key}")).send_json(&body))
+     };
+-    key_check_result(preset.label, status, &text)
++    key_check_result(preset.label, status, &text, key)
+ }
+ 
+ /// Live model list from `GET {base}/models`.
+@@ -138,7 +138,7 @@ pub fn list_models(preset: &'static Preset, key: &str) -> Result<Vec<String>, St
+     }
+     let (status, text) = get_models(&super::agent(30), preset, key);
+     if status != 200 {
+-        return Err(list_error(preset.label, status, &text));
++        return Err(list_error(preset.label, status, &text, key));
+     }
+     let v: Value = serde_json::from_str(&text).map_err(|_| format!("{label} sent an unreadable model list."))?;
+     let ids = parse_model_ids(&v);
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/main.rs b/crates/desktop/src/main.rs
+index 5a8e2f0..86ac57c 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/main.rs
++++ b/crates/desktop/src/main.rs
+@@ -23,10 +23,20 @@ use tao::window::{Icon, WindowBuilder};
+ use wry::WebViewBuilder;
+ use wry::http::{Request, Response, header::CONTENT_TYPE};
+ 
++// `allow_missing`: the crate (and its tests) compile before build.ps1 has produced the UI;
++// build.rs warns when a release build would embed no UI.
+ #[derive(Embed)]
+ #[folder = "../ui/dist/"]
++#[allow_missing = true]
+ struct Assets;
+ 
++/// Strict CSP: only our own embedded files. wasm needs 'wasm-unsafe-eval'; no inline script is
++/// allowed (index.html loads boot.js as a module). Inline styles stay: Leptos sets style attributes.
++const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'";
++
++/// Shown instead of a bare "not found" when the exe was built without the UI.
++const NO_UI: &str = "<!doctype html><meta charset=utf-8><title>Quantum Explainer</title><body style=\"font:16px system-ui;color:#ddd;background:#121318;padding:2em\"><h1>The interface was not built into this app</h1><p>Build it with <code>.\\build.ps1</code>, which compiles the interface before the app.</p>";
++
+ enum UserEvent {
+     /// JSON event for the UI (delivered to `window.__qe`).
+     Emit(Value),
+@@ -57,13 +67,15 @@ fn serve(req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+         Some(file) => Response::builder()
+             .header(CONTENT_TYPE, mime(path))
+             .header("Cache-Control", "no-cache")
+-            // Strict CSP: only our own embedded files; wasm needs 'wasm-unsafe-eval'.
+-            .header(
+-                "Content-Security-Policy",
+-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'",
+-            )
++            .header("Content-Security-Policy", CSP)
+             .body(file.data)
+             .unwrap(),
++        None if path == "index.html" => Response::builder()
++            .status(404)
++            .header(CONTENT_TYPE, mime(path))
++            .header("Content-Security-Policy", CSP)
++            .body(Cow::Borrowed(NO_UI.as_bytes()))
++            .unwrap(),
+         None => Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
+     }
+ }
+@@ -116,9 +128,27 @@ fn status() -> Value {
+ }
+ 
+ /// Which provider a pasted key is for: the UI's explicit choice, else an unambiguous key prefix.
++/// A choice that contradicts an unambiguous prefix is refused here, before the key check, so a
++/// key is never sent to another company's API (the dropdown keeps its last choice between saves).
+ fn key_provider(requested: Option<&str>, key: &str) -> Result<&'static llm::Preset, (String, bool)> {
+     if let Some(id) = requested.filter(|s| !s.is_empty()) {
+-        return llm::preset(id).ok_or_else(|| ("Unknown provider. Choose one from the list.".to_string(), true));
++        let chosen = llm::preset(id).ok_or_else(|| ("Unknown provider. Choose one from the list.".to_string(), true))?;
++        if let llm::Detected::Provider(d) = llm::detect_provider(key) {
++            if d != chosen.id {
++                let d = llm::preset(d).expect("detected providers exist");
++                // The UI adds "Choose the provider above." when needs_provider is set.
++                return Err((
++                    format!(
++                        "This looks like a key for {}, but {} is selected. It was not sent anywhere.",
++                        llm::short_name(d.label),
++                        llm::short_name(chosen.label)
++                    ),
++                    true,
++                ));
++            }
++        }
++        // Shared ("sk-") and unknown prefixes follow the explicit choice.
++        return Ok(chosen);
+     }
+     match llm::detect_provider(key) {
+         llm::Detected::Provider(id) => Ok(llm::preset(id).expect("detected providers exist")),
+@@ -132,6 +162,15 @@ fn key_provider(requested: Option<&str>, key: &str) -> Result<&'static llm::Pres
+     }
+ }
+ 
++/// Longest question accepted, in characters. The question is sent in up to three paid prompts
++/// (router, explainer, one repair), each retried when busy, so a huge paste is refused here,
++/// before anything is sent. The UI's textarea limit should match.
++const MAX_QUESTION_CHARS: usize = 2000;
++
++fn question_too_long(question: &str) -> bool {
++    question.chars().count() > MAX_QUESTION_CHARS
++}
++
+ /// The provider a message names, or the active one when it names none. An unknown id gives
+ /// `None`, so a typo can never act on a different provider's key.
+ fn named_or_active(msg: &Value) -> Option<&'static llm::Preset> {
+@@ -265,6 +304,11 @@ fn handle_ipc(body: &str, proxy: &EventLoopProxy<UserEvent>, prompts: &Arc<promp
+             if question.is_empty() {
+                 return;
+             }
++            if question_too_long(&question) {
++                let message = format!("Please keep the question under {MAX_QUESTION_CHARS} characters.");
++                send(json!({"type": "error", "id": id, "message": message}));
++                return;
++            }
+             let proxy = proxy.clone();
+             let prompts = Arc::clone(prompts);
+             std::thread::spawn(move || {
+@@ -319,7 +363,12 @@ fn data_dir() -> Option<std::path::PathBuf> {
+ }
+ 
+ fn main() {
+-    std::panic::set_hook(Box::new(|info| fatal(&format!("Something went wrong and the app has to close.\n\n{info}"))));
++    // Only the panic message: its location is a source path (for a dependency, one inside the
++    // build account's user folder), which means nothing to a learner.
++    std::panic::set_hook(Box::new(|info| {
++        let what = info.payload_as_str().unwrap_or("Unexpected internal error.");
++        fatal(&format!("Something went wrong and the app has to close.\n\n{what}"))
++    }));
+     if let Err(e) = run() {
+         fatal(&format!(
+             "The window could not start.\n\n{e}\n\nQuantum Explainer needs the Microsoft Edge WebView2 Runtime (included with Windows 11)."
+@@ -374,7 +423,10 @@ fn run() -> wry::Result<()> {
+             .with_https_scheme(true) // https://app.localhost → secure context (WebGPU etc.)
+             .with_theme(Theme::Dark)
+             .with_scroll_bar_style(ScrollBarStyle::FluentOverlay) // Windows 11 overlay scrollbars
+-            .with_default_context_menus(cfg!(debug_assertions));
++            .with_default_context_menus(cfg!(debug_assertions))
++            // F5 / Ctrl+R / Ctrl+P / Ctrl+F belong to a browser, not this app: a reload mid-run
++            // would orphan the running question. Dev builds keep them (F5 picks up a rebuilt UI).
++            .with_browser_accelerator_keys(cfg!(debug_assertions));
+     }
+     let webview = builder
+         .with_url("app://localhost/")
+@@ -411,13 +463,26 @@ fn run() -> wry::Result<()> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::key_provider;
++    use super::{MAX_QUESTION_CHARS, key_provider, question_too_long};
++
++    #[test]
++    fn question_length_is_counted_in_characters() {
++        assert!(!question_too_long(&"q".repeat(MAX_QUESTION_CHARS)));
++        assert!(question_too_long(&"q".repeat(MAX_QUESTION_CHARS + 1)));
++        // ψ is two bytes: the limit is on characters, not bytes.
++        assert!(!question_too_long(&"ψ".repeat(MAX_QUESTION_CHARS)));
++        assert!(question_too_long(&"ψ".repeat(MAX_QUESTION_CHARS + 1)));
++    }
+ 
+     #[test]
+     fn save_key_provider_resolution() {
+-        // An explicit provider always wins over the prefix.
++        // An explicit provider decides for shared ("sk-") prefixes...
+         assert_eq!(key_provider(Some("deepseek"), "sk-abcdefghijklmnopqrstuvwxyz").unwrap().id, "deepseek");
+-        assert_eq!(key_provider(Some("openai"), "AIza-placeholder-not-a-key").unwrap().id, "openai");
++        assert_eq!(key_provider(Some("anthropic"), "sk-ant-api03-abcdefghijklmnop").unwrap().id, "anthropic");
++        // ...but a prefix that names another provider is refused, so the key is never sent there.
++        let (msg, needs) = key_provider(Some("openai"), "AIza-placeholder-not-a-key").unwrap_err();
++        assert!(needs && msg.contains("Google Gemini") && msg.contains("OpenAI"), "{msg}");
++        assert!(key_provider(Some("openai"), "sk-ant-api03-abcdefghijklmnop").is_err());
+         // Otherwise only unambiguous prefixes are routed.
+         assert_eq!(key_provider(None, "sk-ant-api03-abcdefghijklmnop").unwrap().id, "anthropic");
+         assert_eq!(key_provider(Some(""), "sk-or-v1-abcdefghijklmnop").unwrap().id, "openrouter");
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/pipeline.rs b/crates/desktop/src/pipeline.rs
+index 3666de2..d2454de 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/desktop/src/pipeline.rs
++++ b/crates/desktop/src/pipeline.rs
+@@ -34,9 +34,14 @@ pub fn run(
+         )?;
+         let (route, clean) = parse_json(&raw);
+         // Same test as workflow.py's `if not route`: an empty object counts as no answer.
++        // It is an error, not a final answer: the UI shows every final message under
++        // "Not a quantum-algorithm question", which would mislabel a valid question.
+         let Some(Value::Object(route)) = route.filter(truthy) else {
+             ev("stage", json!({"stage": "route", "state": "error"}));
+-            return Ok(Some("The router's answer was not valid JSON. Please try again.".into()));
++            for s in ["explain", "verify", "practice"] {
++                ev("stage", json!({"stage": s, "state": "skipped"}));
++            }
++            return Err("The router's answer was not valid JSON. Please try again.".into());
+         };
+         let in_scope = route.get("in_scope").is_some_and(truthy);
+         // workflow.py passes a missing algorithm through json.dumps → "null".
+@@ -84,7 +89,9 @@ pub fn run(
+             let (expl, clean) = parse_json(&raw);
+             let expl = expl.filter(truthy);
+             explanation = expl.clone().unwrap_or_else(|| Value::String(raw.clone()));
+-            ev("explanation", json!({"attempt": attempt, "data": explanation, "clean": clean, "seconds": t}));
++            // `explanation` (P4) and `expl_text` (P3) stay exactly what workflow.py sends; only
++            // the copy shown in the UI falls back to the model's text when there are no steps.
++            ev("explanation", json!({"attempt": attempt, "data": shown_explanation(expl.as_ref(), &raw), "clean": clean, "seconds": t}));
+             ev("stage", json!({"stage": "explain", "state": "done", "attempt": attempt}));
+ 
+             let Some(algo) = &algo else {
+@@ -146,3 +153,29 @@ pub fn run(
+ fn ev_notice(ev: &mut impl FnMut(&str, Value), message: String) {
+     ev("notice", json!({"message": message}));
+ }
++
++/// What the UI gets as the explanation: the parsed object when it has a non-empty `steps` list
++/// (the UI renders it as a step deck), otherwise the model's raw text, which the UI shows as plain
++/// text. An object without steps would render as an empty deck reading "1 of 0".
++fn shown_explanation(parsed: Option<&Value>, raw: &str) -> Value {
++    match parsed {
++        Some(v) if v.get("steps").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) => v.clone(),
++        _ => Value::String(raw.to_string()),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::shown_explanation;
++    use serde_json::json;
++
++    #[test]
++    fn explanation_without_steps_is_shown_as_text() {
++        let with_steps = json!({"steps": [{"title": "H on q0"}], "summary": "s"});
++        assert_eq!(shown_explanation(Some(&with_steps), "raw"), with_steps);
++        for parsed in [json!({"summary": "no steps"}), json!({"steps": []}), json!({"steps": "one"}), json!([1, 2])] {
++            assert_eq!(shown_explanation(Some(&parsed), "raw text"), json!("raw text"), "{parsed}");
++        }
++        assert_eq!(shown_explanation(None, "not json"), json!("not json"));
++    }
++}
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/atlas.rs b/crates/ui/src/atlas.rs
+index e00ce47..1711222 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/atlas.rs
++++ b/crates/ui/src/atlas.rs
+@@ -288,7 +288,8 @@ fn matches(t: &Topic, q: &str) -> bool {
+     if q.is_empty() {
+         return true;
+     }
+-    let hay = format!("{} {} {} {}", t.title, t.kicker, t.summary, t.keywords.join(" ")).to_lowercase();
++    // The section title is searched too: it heads every card group, so "protocols" must find teleportation.
++    let hay = format!("{} {} {} {} {}", t.title, section_title(&t.section), t.kicker, t.summary, t.keywords.join(" ")).to_lowercase();
+     q.split_whitespace().all(|w| hay.contains(w))
+ }
+ 
+@@ -360,15 +361,20 @@ pub fn Atlas() -> impl IntoView {
+                         on:input=move |e| query.set(event_target_value(&e))
+                     />
+                 </label>
+-                <Show when=move || !query.get().trim().is_empty()>
+-                    <p class="a-count">
+-                        {move || match results().len() {
++                // Always in the DOM (a live region is only announced reliably if it exists before its
++                // text changes); with no query it is empty and visually hidden, so it takes no space.
++                <p class="a-count" role="status" class:vh=move || query.with(|q| q.trim().is_empty())>
++                    {move || {
++                        if query.with(|q| q.trim().is_empty()) {
++                            return String::new();
++                        }
++                        match results().len() {
+                             0 => "No page yet for that. Try a broader word.".to_string(),
+                             1 => "1 page".to_string(),
+                             n => format!("{n} pages"),
+-                        }}
+-                    </p>
+-                </Show>
++                        }
++                    }}
++                </p>
+             </header>
+             <div class="a-map">
+                 <GrowMap map=map dim=dim class="atlas-map" />
+@@ -436,10 +442,13 @@ pub fn TopicPage() -> impl IntoView {
+                 </div>
+                 <p class="tp-summary" data-reveal>{tp.summary.clone()}</p>
+                 <div class="tp-blocks">{blocks}</div>
+-                <section class="tp-next" data-reveal>
+-                    <h2>"Keep going"</h2>
+-                    <div class="a-cards">{next}</div>
+-                </section>
++                // Only when there is somewhere to go (teleportation has no next or related pages).
++                {(!next.is_empty()).then(|| view! {
++                    <section class="tp-next" data-reveal>
++                        <h2>"Keep going"</h2>
++                        <div class="a-cards">{next}</div>
++                    </section>
++                })}
+                 {(!tp.sources.is_empty()).then(|| view! {
+                     <section class="tp-sources">
+                         <h2>"Sources"</h2>
+@@ -645,37 +654,58 @@ fn CircuitBlock(title: String, circuit: Circuit, expect: BTreeMap<String, f64>,
+         })
+         .collect_view();
+     let over = qubits.as_ref().map(|q| format!(" for qubit{} {}", if q.len() > 1 { "s" } else { "" }, q.iter().map(|x| format!("q{x}")).collect::<Vec<_>>().join(", "))).unwrap_or_default();
++    // The one pending playback timeout. Every stop cancels it, so Pause then Play cannot leave an
++    // old chain running beside the new one (double speed), and leaving the page cannot fire it on
++    // this block's disposed signals.
++    let timer = StoredValue::new(None::<TimeoutHandle>);
++    let stop = move || {
++        playing.set(false);
++        if let Some(Some(h)) = timer.try_update_value(Option::take) {
++            h.clear();
++        }
++    };
++    // Owner cleanup runs this before it drops the block's signals and stored values.
++    on_cleanup(move || {
++        if let Some(Some(h)) = timer.try_update_value(Option::take) {
++            h.clear();
++        }
++    });
++    fn tick(k: RwSignal<usize>, playing: RwSignal<bool>, timer: StoredValue<Option<TimeoutHandle>>, steps: usize) {
++        let handle = set_timeout_with_handle(
++            move || {
++                timer.try_set_value(None);
++                // try_: a backstop in case the block was disposed without its cleanup clearing this
++                if playing.try_get_untracked() != Some(true) {
++                    return;
++                }
++                let Some(cur) = k.try_get_untracked() else { return };
++                let next = cur + 1;
++                k.set(next.min(steps));
++                if next < steps {
++                    tick(k, playing, timer, steps);
++                } else {
++                    playing.set(false);
++                }
++            },
++            Duration::from_millis(1700),
++        );
++        timer.try_set_value(handle.ok());
++    }
+     let play = move |_| {
+         if playing.get_untracked() {
+-            playing.set(false);
++            stop();
+             return;
+         }
++        stop();
+         playing.set(true);
+         k.set(0);
+-        fn tick(k: RwSignal<usize>, playing: RwSignal<bool>, steps: usize) {
+-            set_timeout(
+-                move || {
+-                    if !playing.get_untracked() {
+-                        return;
+-                    }
+-                    let next = k.get_untracked() + 1;
+-                    k.set(next.min(steps));
+-                    if next < steps {
+-                        tick(k, playing, steps);
+-                    } else {
+-                        playing.set(false);
+-                    }
+-                },
+-                Duration::from_millis(1700),
+-            );
+-        }
+-        tick(k, playing, steps);
++        tick(k, playing, timer, steps);
+     };
+     let ticks = (0..=steps)
+         .map(|i| {
+             view! {
+                 <li>
+-                    <button class="cb-tick" aria-current=move || if k.get() == i { "step" } else { "false" } on:click=move |_| { playing.set(false); k.set(i); }>
++                    <button class="cb-tick" aria-current=move || if k.get() == i { "step" } else { "false" } on:click=move |_| { stop(); k.set(i); }>
+                         <span class="vh">{format!("Step {i}")}</span>
+                     </button>
+                 </li>
+@@ -702,9 +732,9 @@ fn CircuitBlock(title: String, circuit: Circuit, expect: BTreeMap<String, f64>,
+             </div>
+             <div class="cb-controls">
+                 <button class="btn ghost" on:click=play>{move || if playing.get() { "Pause" } else { "Play" }}</button>
+-                <button class="btn ghost" disabled=move || k.get() == 0 on:click=move |_| { playing.set(false); k.update(|v| *v = v.saturating_sub(1)); }>"Back"</button>
++                <button class="btn ghost" disabled=move || k.get() == 0 on:click=move |_| { stop(); k.update(|v| *v = v.saturating_sub(1)); }>"Back"</button>
+                 <ol class="cb-ticks">{ticks}</ol>
+-                <button class="btn primary" disabled={move || k.get() >= steps} on:click=move |_| { playing.set(false); k.update(|v| *v = (*v + 1).min(steps)); }>"Next gate"</button>
++                <button class="btn primary" disabled={move || k.get() >= steps} on:click=move |_| { stop(); k.update(|v| *v = (*v + 1).min(steps)); }>"Next gate"</button>
+             </div>
+             <p class="cb-note">{note}</p>
+             <div class="cb-result">{checks}</div>
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/bridge.rs b/crates/ui/src/bridge.rs
+index 7eedcd2..e25cdd7 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/bridge.rs
++++ b/crates/ui/src/bridge.rs
+@@ -46,6 +46,12 @@ pub fn reduced_motion() -> bool {
+ 
+ /// Run `update` inside a same-document View Transition (Chromium), so the DOM change animates.
+ /// The promise resolves on the next macrotask, after Leptos has applied the update.
++///
++/// Only the short fade between the old and new snapshots runs inside the transition: while one runs,
++/// Chromium sends every click and wheel to <html>. The slow rise-in of the new screen runs on the
++/// live element instead (app.css, `:root[data-nav]`), so it stays clickable and scrollable. The
++/// attribute flips between "a" and "b" on every change, which restarts that animation even when
++/// Leptos rebuilds the screen in place (one topic page to another keeps its <article>).
+ pub fn view_transition(update: impl FnOnce() + 'static) {
+     let doc = web_sys::window().and_then(|w| w.document()).expect("document");
+     let start = js_sys::Reflect::get(&doc, &"startViewTransition".into()).ok().filter(|f| f.is_function());
+@@ -55,6 +61,11 @@ pub fn view_transition(update: impl FnOnce() + 'static) {
+     };
+     let mut update = Some(update);
+     let cb = Closure::once_into_js(move || {
++        // The old snapshot is already captured here, so the flip never shows on the outgoing screen.
++        if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
++            let next = if root.get_attribute("data-nav").as_deref() == Some("a") { "b" } else { "a" };
++            let _ = root.set_attribute("data-nav", next);
++        }
+         if let Some(f) = update.take() {
+             f();
+         }
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/home.rs b/crates/ui/src/home.rs
+index d494fae..d18c9a4 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/home.rs
++++ b/crates/ui/src/home.rs
+@@ -131,7 +131,9 @@ fn build_hero(states: &[Vec<f64>]) {
+         }
+     }
+     // Captions: each one is visible during its state's hold and cross-fades at the morph midpoints.
+-    let Ok(caps) = stage.query_selector_all(".hero-cap") else { return };
++    // Only the ones in the window: the static copy in `.hero-steps` (reduced motion) is not scrubbed,
++    // and counting it would index past the three morphs.
++    let Ok(caps) = stage.query_selector_all(".hero-caps > .hero-cap") else { return };
+     let mids: Vec<f64> = MORPHS.iter().map(|(a, b)| (a + b) / 2.0).collect();
+     // Sequential, not overlapping: the old caption is gone before the new one rises (no double text).
+     let (near, far) = (0.004, 0.04);
+@@ -215,12 +217,41 @@ pub fn on_resize() {
+ 
+ fn clear_motion() {
+     MOTION.with_borrow_mut(|m| *m = Motion::default());
++    set_bar_on_neg(false);
++}
++
++/// The title bar draws in difference blend, which keeps it legible over the dark ground, the lime
++/// block and the paper close, but no colour can reach a readable contrast in difference over the
++/// coral block (it sits at mid luminance). While that block covers the bar's text line (its
++/// vertical middle), `.app[data-bar="on-neg"]` switches the bar to plain dark ink (app.css).
++fn sync_bar(stage: &HtmlElement) {
++    let Some(app) = stage.parent_element() else { return };
++    let mid = app.query_selector(".titlebar").ok().flatten().map(|b| {
++        let r = b.get_bounding_client_rect();
++        (r.top() + r.bottom()) / 2.0
++    });
++    let under = mid.is_some_and(|mid| {
++        stage.query_selector(".field.f3").ok().flatten().is_some_and(|f| {
++            let r = f.get_bounding_client_rect();
++            r.top() < mid && r.bottom() > mid
++        })
++    });
++    set_bar_on_neg(under);
++}
++
++/// Written only when it changes, not on every scroll event.
++fn set_bar_on_neg(on: bool) {
++    let Some(app) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".app").ok().flatten()) else { return };
++    if app.has_attribute("data-bar") != on {
++        let _ = if on { app.set_attribute("data-bar", "on-neg") } else { app.remove_attribute("data-bar") };
++    }
+ }
+ 
+ /// Scroll or resize while Home is shown: new targets; the frame loop springs toward them.
+ pub fn on_scroll() {
+     if let Some(stage) = stage() {
+         retarget(&stage, false);
++        sync_bar(&stage);
+     }
+ }
+ 
+@@ -338,6 +369,24 @@ pub fn Home() -> impl IntoView {
+             }
+         })
+         .collect_view();
++    // The same four held states, laid out flat for reduced motion (app.css shows them only then):
++    // the window's clip cuts off every caption inside it, so without this the steps never appear.
++    let steps = grover
++        .steps
++        .iter()
++        .take(4)
++        .enumerate()
++        .map(|(k, s)| {
++            view! {
++                <li class="hero-cap">
++                    <p class="hero-cap-step">{format!("Step {} of 4", k + 1)}</p>
++                    <p class="hero-cap-title">{s.title.clone()}</p>
++                    <p class="hero-cap-ket ket">{s.ket.clone()}</p>
++                    <p class="hero-cap-detail">{s.detail.clone()}</p>
++                </li>
++            }
++        })
++        .collect_view();
+     let showcase_trace = Signal::stored(qcore::trace(&Algo::Grover2 { marked: 1 }));
+ 
+     // After mount: build the hero morph, collect every scrubbed animation, sync to the scroll position.
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/main.rs b/crates/ui/src/main.rs
+index 3f92cf5..392b17d 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/main.rs
++++ b/crates/ui/src/main.rs
+@@ -37,11 +37,21 @@ fn App() -> impl IntoView {
+     }
+ 
+     let _keys = window_event_listener(leptos::ev::keydown, move |e| {
++        if e.alt_key() || e.ctrl_key() || e.meta_key() {
++            return;
++        }
++        // Arrows belong to a focused field or picker (a <select> changes its option with them).
+         let typing = e
+             .target()
+             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+-            .is_some_and(|el| el.closest("input, textarea").ok().flatten().is_some());
+-        if !typing && matches!(e.key().as_str(), "ArrowLeft" | "ArrowRight") {
++            .is_some_and(|el| el.closest("input, textarea, select").ok().flatten().is_some());
++        // Nor may they step the Lab or Tutor behind an open Settings sheet; checked on the document,
++        // because a click on the sheet's text leaves focus on the body.
++        let sheet_open = web_sys::window()
++            .and_then(|w| w.document())
++            .and_then(|d| d.query_selector("#settings:popover-open").ok().flatten())
++            .is_some();
++        if !typing && !sheet_open && matches!(e.key().as_str(), "ArrowLeft" | "ArrowRight") {
+             app.key.update(|(k, n)| {
+                 *k = e.key();
+                 *n += 1;
+@@ -184,6 +194,8 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
+     let key = RwSignal::new(String::new());
+     // "" = detect the provider from the key's prefix
+     let choice = RwSignal::new(String::new());
++    // True while this form's save waits for the host's answer. The field keeps the key until then.
++    let pending = RwSignal::new(false);
+     let save = move || {
+         let k = key.get_untracked();
+         if k.trim().is_empty() || !app.host {
+@@ -192,13 +204,27 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
+         app.status.update(|s| {
+             s.checking = true;
+             s.key_error = None;
++            s.settings_error = None;
+             s.just_saved = false;
+         });
+         let p = choice.get_untracked();
+         let msg = if p.is_empty() { json!({"cmd": "save_key", "key": k}) } else { json!({"cmd": "save_key", "key": k, "provider": p}) };
+         bridge::send(msg);
+-        key.set(String::new());
++        pending.set(true);
+     };
++    // The host has answered this form's save: clear the key, as before, after a real check with the
++    // provider (saved or refused). Keep it only when the host asks which provider it is for: that
++    // key was never tried, and the reply says "choose the provider, then save it again".
++    // Gated on `pending`, so unrelated status events never wipe what is being typed.
++    Effect::new(move |_| {
++        let (checking, needs) = app.status.with(|s| (s.checking, s.needs_provider));
++        if pending.get_untracked() && !checking {
++            pending.set(false);
++            if !needs {
++                key.set(String::new());
++            }
++        }
++    });
+     let providers = move || app.status.with(|s| s.providers.clone());
+     let active = move || app.status.with(|s| s.provider.clone());
+     let options = move || {
+@@ -267,13 +293,28 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
+             <div class="sheet-row">
+                 <label class="field-label" for=format!("{id}-model")>"Model"</label>
+                 {move || match models() {
+-                    Some(list) => {
++                    Some(mut list) => {
+                         let cur = current_model();
++                        // The model in use is always offered and selected, even when the provider's
++                        // list leaves it out (a retired or overridden id). Otherwise the browser shows
++                        // the first entry as if it were in use, and picking it fires no change.
++                        if !cur.is_empty() && !list.contains(&cur) {
++                            list.insert(0, cur.clone());
++                        }
++                        if list.is_empty() {
++                            return view! {
++                                <span class="sheet-model">{current_model}</span>
++                                <span class="error-line">"The provider returned no models."</span>
++                            }
++                            .into_any();
++                        }
+                         let opts = list
+                             .into_iter()
+                             .map(|m| {
+                                 let sel = m == cur;
+-                                view! { <option value=m.clone() selected=sel>{m.clone()}</option> }
++                                // the value stays the bare id: it is what set_provider receives
++                                let label = if sel { format!("{m} (current)") } else { m.clone() };
++                                view! { <option value=m.clone() selected=sel>{label}</option> }
+                             })
+                             .collect_view();
+                         view! {
+@@ -318,7 +359,14 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
+             <p class="error-line" role="alert">
+                 {move || app.status.with(|s| {
+                     let e = s.key_error.clone().unwrap_or_default();
+-                    if s.needs_provider && !e.is_empty() { format!("{e} Choose the provider above.") } else { e }
++                    if s.needs_provider && !e.is_empty() {
++                        format!("{e} Choose the provider above.")
++                    } else if e.is_empty() {
++                        // a failed model switch or key removal (settings.json or Credential Manager)
++                        s.settings_error.clone().unwrap_or_default()
++                    } else {
++                        e
++                    }
+                 })}
+             </p>
+             <div class="sheet-actions">
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/state.rs b/crates/ui/src/state.rs
+index 27318a6..a98a7e6 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/state.rs
++++ b/crates/ui/src/state.rs
+@@ -55,6 +55,9 @@ pub struct Status {
+     pub key_source: String,
+     pub key_hint: String,
+     pub key_error: Option<String>,
++    /// Why the host could not change a setting (save the model choice, remove a key). Status is
++    /// rebuilt on every status event, so it clears itself on the next successful one.
++    pub settings_error: Option<String>,
+     pub checking: bool,
+     pub just_saved: bool,
+ }
+@@ -71,6 +74,8 @@ pub struct Run {
+     pub explanation: Option<Value>,
+     pub repaired: Option<Vec<String>>,
+     pub verification: Option<Value>,
++    /// Which attempt the current verification is for: 0 = the first explanation, 1 = the correction.
++    pub verify_attempt: u64,
+     pub algo: Option<Algo>,
+     pub practice: Option<Value>,
+     pub final_msg: Option<String>,
+@@ -132,6 +137,7 @@ impl AppState {
+                 key_source: s(&ev, "key_source"),
+                 key_hint: s(&ev, "key_hint"),
+                 key_error: None,
++                settings_error: ev.get("settings_error").and_then(Value::as_str).map(String::from),
+                 checking: false,
+                 just_saved: ev.get("key_saved").and_then(Value::as_bool).unwrap_or(false),
+             });
+@@ -185,10 +191,14 @@ impl AppState {
+                             .and_then(Value::as_array)
+                             .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect())
+                             .unwrap_or_default(),
+-                    )
++                    );
++                    // The first attempt's verdict and claimed numbers no longer describe what is on
++                    // screen once the correction is under way; the next verification replaces them.
++                    r.verification = None;
+                 }
+                 "verification" => {
+                     r.verification = ev.get("data").cloned();
++                    r.verify_attempt = ev.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                     let key = s(&ev, "trace_algo");
+                     r.algo = qcore::norm_params(&key, ev.get("params").unwrap_or(&Value::Null));
+                 }
+@@ -217,7 +227,10 @@ impl AppState {
+     }
+ 
+     pub fn ask(&self, question: String, level: &str) {
+-        let id = self.run.with_untracked(|r| r.id) + 1;
++        // Unique across page loads (a reload restarts the counter at 0 while an old run's thread is
++        // still emitting): a millisecond clock, or one more than the last id if the clock repeats.
++        // Well under 2^53, so it survives JSON and the host's as_u64 unchanged.
++        let id = (js_sys::Date::now() as u64).max(self.run.with_untracked(|r| r.id) + 1);
+         self.run.set(Run { id, question: question.clone(), level: level.into(), running: true, ..Default::default() });
+         crate::bridge::send(serde_json::json!({"cmd": "ask", "id": id, "question": question, "level": level}));
+     }
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/tutor.rs b/crates/ui/src/tutor.rs
+index 9cde2af..9462e25 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/crates/ui/src/tutor.rs
++++ b/crates/ui/src/tutor.rs
+@@ -210,9 +210,27 @@ fn ResultView() -> impl IntoView {
+     // Each part reads only its own slice of the run, so a new event re-renders just what changed.
+     let head_m = Memo::new(move |_| run.with(|r| (r.question.clone(), r.level.clone(), r.route.clone())));
+     let verdict_m = Memo::new(move |_| {
+-        run.with(|r| (r.error.clone(), r.final_msg.clone(), r.verification.clone(), r.repaired.clone(), r.running, r.notice.clone()))
++        run.with(|r| {
++            (
++                r.error.clone(),
++                r.final_msg.clone(),
++                r.verification.clone(),
++                r.repaired.clone(),
++                r.running,
++                r.notice.clone(),
++                r.explanation.is_some(),
++                r.verify_attempt,
++            )
++        })
+     });
+     let expl_m = Memo::new(move |_| run.with(|r| r.explanation.clone()));
++    // A correction replaces the explanation within the same run: start it from its first step, as
++    // the old index means nothing in the new text (and may be past its end). The memo only notifies
++    // when the explanation itself changes, so other events keep the chosen step.
++    Effect::new(move |_| {
++        expl_m.track();
++        step.set(0);
++    });
+     let algo_m = Memo::new(move |_| run.with(|r| r.algo.clone()));
+     let practice_m = Memo::new(move |_| run.with(|r| r.practice.clone()));
+     let footer_m = Memo::new(move |_| run.with(|r| (r.running, r.models.clone(), r.seconds)));
+@@ -243,7 +261,7 @@ fn ResultView() -> impl IntoView {
+     };
+ 
+     let verdict = move || {
+-        let (error, final_msg, verification, repaired, running, notice) = verdict_m.get();
++        let (error, final_msg, verification, repaired, running, notice, has_explanation, attempt) = verdict_m.get();
+         if let Some(e) = error {
+             return view! { <div class="verdict" data-kind="error"><h2>"Something went wrong"</h2><p>{e}</p></div> }.into_any();
+         }
+@@ -251,13 +269,20 @@ fn ResultView() -> impl IntoView {
+             return view! { <div class="verdict" data-kind="info"><h2>"Not a quantum-algorithm question"</h2><p>{f}</p></div> }.into_any();
+         }
+         let Some(v) = verification else {
+-            // Retry and fallback notices (e.g. "model busy; retrying in 10s") show here, where they are seen.
+-            let msg = match (running, notice) {
+-                (true, Some(n)) => n,
+-                (true, None) => "Checking will start once the explanation arrives.".to_string(),
+-                _ => String::new(),
++            // No verdict yet: say which part is under way.
++            let (title, msg) = match (&repaired, running) {
++                (Some(m), true) => (
++                    "Correcting the explanation",
++                    format!("The simulator found: {}. The explanation has been sent back once with the correct result and will be checked again.", m.join("; ")),
++                ),
++                (None, true) if has_explanation => ("Checking the numbers", "The simulator is recomputing the final probabilities.".to_string()),
++                (_, true) => ("Waiting for the explanation", "Checking will start once the explanation arrives.".to_string()),
++                _ => ("Waiting for the explanation", String::new()),
+             };
+-            return view! { <div class="verdict" data-kind="pending"><h2>"Waiting for the explanation"</h2><p>{msg}</p></div> }.into_any();
++            // Retry and fallback notices (e.g. "model busy; retrying in 10s") show here too, where they
++            // are seen, in addition to the state line (a stale notice must not hide a newer state).
++            let notice = notice.filter(|_| running).map(|n| view! { <p>{n}</p> });
++            return view! { <div class="verdict" data-kind="pending"><h2>{title}</h2><p>{msg}</p>{notice}</div> }.into_any();
+         };
+         match v.get("ok").and_then(Value::as_bool) {
+             None => view! {
+@@ -270,13 +295,19 @@ fn ResultView() -> impl IntoView {
+             Some(ok) => {
+                 let truth = probs(v.get("truth"));
+                 let claimed = probs(v.get("claimed"));
++                let mismatches = || v.get("mismatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
++                // The first attempt's failure is followed at once by the correction, so it is never the
++                // final word: "even after one correction" is said only about the corrected attempt.
++                let correcting = !ok && attempt == 0 && running;
+                 let (title, body) = match (ok, repaired) {
+                     (true, None) => ("Verified by the simulator".to_string(), "Every final probability in the explanation matches the simulation within 0.02.".to_string()),
+                     (true, Some(m)) => ("Corrected, then verified".to_string(), format!("The first explanation was wrong ({}). It was sent back once with the simulator's result and now matches.", m.join("; "))),
+-                    (false, _) => ("The numbers do not match".to_string(), format!("Even after one correction: {}. Trust the simulated column.", v.get("mismatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default())),
++                    (false, _) if correcting => ("Checking found a mistake".to_string(), format!("Correcting it: {}.", mismatches())),
++                    (false, _) if attempt == 0 => ("The numbers do not match".to_string(), format!("{}. Trust the simulated column.", mismatches())),
++                    (false, _) => ("The numbers do not match".to_string(), format!("Even after one correction: {}. Trust the simulated column.", mismatches())),
+                 };
+                 view! {
+-                    <div class="verdict" data-kind=if ok { "ok" } else { "bad" }>
++                    <div class="verdict" data-kind=if ok { "ok" } else if correcting { "pending" } else { "bad" }>
+                         <h2 role="status">{title}</h2>
+                         <p>{body}</p>
+                         <Compare claimed=claimed truth=truth />
+@@ -292,9 +323,15 @@ fn ResultView() -> impl IntoView {
+             return view! { <div class="steps loading" aria-busy="true"><div class="skel"></div><div class="skel"></div><div class="skel short"></div></div> }.into_any();
+         };
+         if let Value::String(raw) = &e {
+-            return view! { <div class="steps"><p class="detail">{raw.clone()}</p></div> }.into_any();
++            return view! { <div class="steps"><p class="detail raw">{raw.clone()}</p></div> }.into_any();
+         }
+         let steps: Vec<Value> = e.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
++        if steps.is_empty() {
++            // The model answered in JSON but not in the explainer's shape (no steps): show everything it
++            // wrote rather than an empty card with a "1 of 0" counter.
++            let raw = serde_json::to_string_pretty(&e).unwrap_or_default();
++            return view! { <div class="steps"><p class="detail raw">{raw}</p></div> }.into_any();
++        }
+         let total = steps.len();
+         let goal = text(&e, "goal");
+         let final_result = text(&e, "final_result");
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/build.ps1 b/build.ps1
+index 2263767..ec6239f 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/build.ps1
++++ b/build.ps1
+@@ -2,6 +2,8 @@
+ #   .\build.ps1            release build -> target\release\QuantumExplainer.exe
+ #   .\build.ps1 -Dev       debug build -> target\debug\QuantumExplainer.exe (WebView devtools enabled)
+ #   .\build.ps1 -Run       build and start the app
++# Output goes where cargo puts it: target\ unless CARGO_TARGET_DIR (or build.target-dir) says
++# otherwise. WebView2Loader.dll is copied next to the exe; the two files ship together.
+ param([switch]$Dev, [switch]$Run)
+ # Cargo writes progress to stderr; in Windows PowerShell 5.1 "Stop" would turn that into errors,
+ # so failures are detected through $LASTEXITCODE instead.
+@@ -10,7 +12,9 @@ $root = $PSScriptRoot
+ $llvm = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "MartinStorsjo.LLVM-MinGW.MSVCRT*" -ErrorAction SilentlyContinue |
+     ForEach-Object { Get-ChildItem $_.FullName -Directory } | Select-Object -First 1
+ if ($llvm) { $env:Path = "$($llvm.FullName)\bin;$env:Path" }
+-$env:Path = "$env:USERPROFILE\.cargo\bin;$root\.tools\bin;$env:Path"
++# .tools\bin first: the pinned wasm-bindgen CLI must match the wasm-bindgen crate version exactly,
++# so no other wasm-bindgen on PATH (e.g. one in .cargo\bin) may win.
++$env:Path = "$root\.tools\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+ $tc = "+stable-x86_64-pc-windows-gnullvm"
+ $profile = if ($Dev) { "debug" } else { "release" }
+ # (an if-expression would unwrap a one-item array into a string, and splatting a string passes its characters)
+@@ -18,14 +22,26 @@ $flag = [string[]]@()
+ if (-not $Dev) { $flag = [string[]]@("--release") }
+ 
+ Push-Location $root
++# Keep the build account's folder out of the exe and the wasm: dependency sources live under
++# %USERPROFILE%\.cargo\registry, and their paths are compiled in as panic locations. Plain RUSTFLAGS
++# is split on spaces, which breaks on a profile such as "C:\Users\HP OMEN 16"; the encoded form
++# separates flags with 0x1f instead. It replaces any rustflags from cargo config (none are used here).
++# Cargo rebuilds everything once when these flags change.
++$oldRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
++$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=~") -join [char]0x1f
+ try {
++    # Where cargo writes (honours CARGO_TARGET_DIR and build.target-dir); --no-deps needs no download.
++    $td = ((cargo $tc metadata --format-version 1 --no-deps --offline) -join "`n" | ConvertFrom-Json).target_directory
++    if ($LASTEXITCODE -or -not $td) { throw "cargo metadata failed" }
++    $out = Join-Path $td $profile
++
+     # 1. Interface -> WebAssembly
+     cargo $tc build -p ui --target wasm32-unknown-unknown @flag
+     if ($LASTEXITCODE) { throw "ui build failed" }
+     $dist = "$root\crates\ui\dist"
+     if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+     New-Item -ItemType Directory -Force "$dist\fonts" | Out-Null
+-    wasm-bindgen --target web --no-typescript --out-dir $dist --out-name ui "$root\target\wasm32-unknown-unknown\$profile\ui.wasm"
++    wasm-bindgen --target web --no-typescript --out-dir $dist --out-name ui "$td\wasm32-unknown-unknown\$profile\ui.wasm"
+     if ($LASTEXITCODE) { throw "wasm-bindgen failed" }
+     Copy-Item "$root\crates\ui\index.html", "$root\crates\ui\boot.js", "$root\crates\ui\styles\app.css" $dist
+     Copy-Item "$root\crates\ui\assets\fonts\*.woff2" "$dist\fonts"
+@@ -33,7 +49,24 @@ try {
+     # 2. Native app (embeds dist/)
+     cargo $tc build -p desktop @flag
+     if ($LASTEXITCODE) { throw "desktop build failed" }
+-    $exe = "$root\target\$profile\QuantumExplainer.exe"
+-    Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB)"
++
++    # 3. WebView2Loader.dll next to the exe. webview2-com-sys links the static loader only for MSVC
++    # targets; this gnullvm exe imports WebView2Loader.dll at load time, and without a copy in its
++    # own folder Windows searches PATH (or fails before main() can explain anything). The copy
++    # comes from the locked webview2-com-sys package (its x64 folder: this is an x86_64 build).
++    $meta = (cargo $tc metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-gnullvm) -join "`n" | ConvertFrom-Json
++    if ($LASTEXITCODE -or -not $meta) { throw "cargo metadata failed" }
++    $wv = @($meta.packages | Where-Object { $_.name -eq "webview2-com-sys" })
++    if ($wv.Count -ne 1) { throw "expected one webview2-com-sys package, found $($wv.Count)" }
++    $dll = Join-Path (Split-Path $wv[0].manifest_path) "x64\WebView2Loader.dll"
++    if (-not (Test-Path -LiteralPath $dll)) { throw "WebView2Loader.dll not found at $dll" }
++    Copy-Item -LiteralPath $dll -Destination $out -Force -ErrorAction Stop
++
++    $exe = Join-Path $out "QuantumExplainer.exe"
++    Write-Host "Built $exe ($([math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)) MB) with WebView2Loader.dll beside it"
+     if ($Run) { Start-Process $exe }
+-} finally { Pop-Location }
++} finally {
++    if ($null -eq $oldRustFlags) { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue }
++    else { $env:CARGO_ENCODED_RUSTFLAGS = $oldRustFlags }
++    Pop-Location
++}
+diff --git a/docs/audit/snap-before-ui-desktop-fixes/.gitignore b/.gitignore
+index 75a06b4..eb7b177 100644
+--- a/docs/audit/snap-before-ui-desktop-fixes/.gitignore
++++ b/.gitignore
+@@ -1,6 +1,6 @@
+-target/
++/target/
++/target-*/
+ .tools/
+ crates/ui/dist/
+ .taste-skill/
+ .env
+-target-*/

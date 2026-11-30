@@ -288,7 +288,8 @@ fn matches(t: &Topic, q: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    let hay = format!("{} {} {} {}", t.title, t.kicker, t.summary, t.keywords.join(" ")).to_lowercase();
+    // The section title is searched too: it heads every card group, so "protocols" must find teleportation.
+    let hay = format!("{} {} {} {} {}", t.title, section_title(&t.section), t.kicker, t.summary, t.keywords.join(" ")).to_lowercase();
     q.split_whitespace().all(|w| hay.contains(w))
 }
 
@@ -360,15 +361,20 @@ pub fn Atlas() -> impl IntoView {
                         on:input=move |e| query.set(event_target_value(&e))
                     />
                 </label>
-                <Show when=move || !query.get().trim().is_empty()>
-                    <p class="a-count">
-                        {move || match results().len() {
+                // Always in the DOM (a live region is only announced reliably if it exists before its
+                // text changes); with no query it is empty and visually hidden, so it takes no space.
+                <p class="a-count" role="status" class:vh=move || query.with(|q| q.trim().is_empty())>
+                    {move || {
+                        if query.with(|q| q.trim().is_empty()) {
+                            return String::new();
+                        }
+                        match results().len() {
                             0 => "No page yet for that. Try a broader word.".to_string(),
                             1 => "1 page".to_string(),
                             n => format!("{n} pages"),
-                        }}
-                    </p>
-                </Show>
+                        }
+                    }}
+                </p>
             </header>
             <div class="a-map">
                 <GrowMap map=map dim=dim class="atlas-map" />
@@ -436,10 +442,13 @@ pub fn TopicPage() -> impl IntoView {
                 </div>
                 <p class="tp-summary" data-reveal>{tp.summary.clone()}</p>
                 <div class="tp-blocks">{blocks}</div>
-                <section class="tp-next" data-reveal>
-                    <h2>"Keep going"</h2>
-                    <div class="a-cards">{next}</div>
-                </section>
+                // Only when there is somewhere to go (teleportation has no next or related pages).
+                {(!next.is_empty()).then(|| view! {
+                    <section class="tp-next" data-reveal>
+                        <h2>"Keep going"</h2>
+                        <div class="a-cards">{next}</div>
+                    </section>
+                })}
                 {(!tp.sources.is_empty()).then(|| view! {
                     <section class="tp-sources">
                         <h2>"Sources"</h2>
@@ -645,37 +654,58 @@ fn CircuitBlock(title: String, circuit: Circuit, expect: BTreeMap<String, f64>, 
         })
         .collect_view();
     let over = qubits.as_ref().map(|q| format!(" for qubit{} {}", if q.len() > 1 { "s" } else { "" }, q.iter().map(|x| format!("q{x}")).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+    // The one pending playback timeout. Every stop cancels it, so Pause then Play cannot leave an
+    // old chain running beside the new one (double speed), and leaving the page cannot fire it on
+    // this block's disposed signals.
+    let timer = StoredValue::new(None::<TimeoutHandle>);
+    let stop = move || {
+        playing.set(false);
+        if let Some(Some(h)) = timer.try_update_value(Option::take) {
+            h.clear();
+        }
+    };
+    // Owner cleanup runs this before it drops the block's signals and stored values.
+    on_cleanup(move || {
+        if let Some(Some(h)) = timer.try_update_value(Option::take) {
+            h.clear();
+        }
+    });
+    fn tick(k: RwSignal<usize>, playing: RwSignal<bool>, timer: StoredValue<Option<TimeoutHandle>>, steps: usize) {
+        let handle = set_timeout_with_handle(
+            move || {
+                timer.try_set_value(None);
+                // try_: a backstop in case the block was disposed without its cleanup clearing this
+                if playing.try_get_untracked() != Some(true) {
+                    return;
+                }
+                let Some(cur) = k.try_get_untracked() else { return };
+                let next = cur + 1;
+                k.set(next.min(steps));
+                if next < steps {
+                    tick(k, playing, timer, steps);
+                } else {
+                    playing.set(false);
+                }
+            },
+            Duration::from_millis(1700),
+        );
+        timer.try_set_value(handle.ok());
+    }
     let play = move |_| {
         if playing.get_untracked() {
-            playing.set(false);
+            stop();
             return;
         }
+        stop();
         playing.set(true);
         k.set(0);
-        fn tick(k: RwSignal<usize>, playing: RwSignal<bool>, steps: usize) {
-            set_timeout(
-                move || {
-                    if !playing.get_untracked() {
-                        return;
-                    }
-                    let next = k.get_untracked() + 1;
-                    k.set(next.min(steps));
-                    if next < steps {
-                        tick(k, playing, steps);
-                    } else {
-                        playing.set(false);
-                    }
-                },
-                Duration::from_millis(1700),
-            );
-        }
-        tick(k, playing, steps);
+        tick(k, playing, timer, steps);
     };
     let ticks = (0..=steps)
         .map(|i| {
             view! {
                 <li>
-                    <button class="cb-tick" aria-current=move || if k.get() == i { "step" } else { "false" } on:click=move |_| { playing.set(false); k.set(i); }>
+                    <button class="cb-tick" aria-current=move || if k.get() == i { "step" } else { "false" } on:click=move |_| { stop(); k.set(i); }>
                         <span class="vh">{format!("Step {i}")}</span>
                     </button>
                 </li>
@@ -702,9 +732,9 @@ fn CircuitBlock(title: String, circuit: Circuit, expect: BTreeMap<String, f64>, 
             </div>
             <div class="cb-controls">
                 <button class="btn ghost" on:click=play>{move || if playing.get() { "Pause" } else { "Play" }}</button>
-                <button class="btn ghost" disabled=move || k.get() == 0 on:click=move |_| { playing.set(false); k.update(|v| *v = v.saturating_sub(1)); }>"Back"</button>
+                <button class="btn ghost" disabled=move || k.get() == 0 on:click=move |_| { stop(); k.update(|v| *v = v.saturating_sub(1)); }>"Back"</button>
                 <ol class="cb-ticks">{ticks}</ol>
-                <button class="btn primary" disabled={move || k.get() >= steps} on:click=move |_| { playing.set(false); k.update(|v| *v = (*v + 1).min(steps)); }>"Next gate"</button>
+                <button class="btn primary" disabled={move || k.get() >= steps} on:click=move |_| { stop(); k.update(|v| *v = (*v + 1).min(steps)); }>"Next gate"</button>
             </div>
             <p class="cb-note">{note}</p>
             <div class="cb-result">{checks}</div>

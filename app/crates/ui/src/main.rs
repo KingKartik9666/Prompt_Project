@@ -37,11 +37,21 @@ fn App() -> impl IntoView {
     }
 
     let _keys = window_event_listener(leptos::ev::keydown, move |e| {
+        if e.alt_key() || e.ctrl_key() || e.meta_key() {
+            return;
+        }
+        // Arrows belong to a focused field or picker (a <select> changes its option with them).
         let typing = e
             .target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-            .is_some_and(|el| el.closest("input, textarea").ok().flatten().is_some());
-        if !typing && matches!(e.key().as_str(), "ArrowLeft" | "ArrowRight") {
+            .is_some_and(|el| el.closest("input, textarea, select").ok().flatten().is_some());
+        // Nor may they step the Lab or Tutor behind an open Settings sheet; checked on the document,
+        // because a click on the sheet's text leaves focus on the body.
+        let sheet_open = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.query_selector("#settings:popover-open").ok().flatten())
+            .is_some();
+        if !typing && !sheet_open && matches!(e.key().as_str(), "ArrowLeft" | "ArrowRight") {
             app.key.update(|(k, n)| {
                 *k = e.key();
                 *n += 1;
@@ -184,6 +194,8 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
     let key = RwSignal::new(String::new());
     // "" = detect the provider from the key's prefix
     let choice = RwSignal::new(String::new());
+    // True while this form's save waits for the host's answer. The field keeps the key until then.
+    let pending = RwSignal::new(false);
     let save = move || {
         let k = key.get_untracked();
         if k.trim().is_empty() || !app.host {
@@ -192,13 +204,27 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
         app.status.update(|s| {
             s.checking = true;
             s.key_error = None;
+            s.settings_error = None;
             s.just_saved = false;
         });
         let p = choice.get_untracked();
         let msg = if p.is_empty() { json!({"cmd": "save_key", "key": k}) } else { json!({"cmd": "save_key", "key": k, "provider": p}) };
         bridge::send(msg);
-        key.set(String::new());
+        pending.set(true);
     };
+    // The host has answered this form's save: clear the key, as before, after a real check with the
+    // provider (saved or refused). Keep it only when the host asks which provider it is for: that
+    // key was never tried, and the reply says "choose the provider, then save it again".
+    // Gated on `pending`, so unrelated status events never wipe what is being typed.
+    Effect::new(move |_| {
+        let (checking, needs) = app.status.with(|s| (s.checking, s.needs_provider));
+        if pending.get_untracked() && !checking {
+            pending.set(false);
+            if !needs {
+                key.set(String::new());
+            }
+        }
+    });
     let providers = move || app.status.with(|s| s.providers.clone());
     let active = move || app.status.with(|s| s.provider.clone());
     let options = move || {
@@ -267,13 +293,28 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
             <div class="sheet-row">
                 <label class="field-label" for=format!("{id}-model")>"Model"</label>
                 {move || match models() {
-                    Some(list) => {
+                    Some(mut list) => {
                         let cur = current_model();
+                        // The model in use is always offered and selected, even when the provider's
+                        // list leaves it out (a retired or overridden id). Otherwise the browser shows
+                        // the first entry as if it were in use, and picking it fires no change.
+                        if !cur.is_empty() && !list.contains(&cur) {
+                            list.insert(0, cur.clone());
+                        }
+                        if list.is_empty() {
+                            return view! {
+                                <span class="sheet-model">{current_model}</span>
+                                <span class="error-line">"The provider returned no models."</span>
+                            }
+                            .into_any();
+                        }
                         let opts = list
                             .into_iter()
                             .map(|m| {
                                 let sel = m == cur;
-                                view! { <option value=m.clone() selected=sel>{m.clone()}</option> }
+                                // the value stays the bare id: it is what set_provider receives
+                                let label = if sel { format!("{m} (current)") } else { m.clone() };
+                                view! { <option value=m.clone() selected=sel>{label}</option> }
                             })
                             .collect_view();
                         view! {
@@ -318,7 +359,14 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
             <p class="error-line" role="alert">
                 {move || app.status.with(|s| {
                     let e = s.key_error.clone().unwrap_or_default();
-                    if s.needs_provider && !e.is_empty() { format!("{e} Choose the provider above.") } else { e }
+                    if s.needs_provider && !e.is_empty() {
+                        format!("{e} Choose the provider above.")
+                    } else if e.is_empty() {
+                        // a failed model switch or key removal (settings.json or Credential Manager)
+                        s.settings_error.clone().unwrap_or_default()
+                    } else {
+                        e
+                    }
                 })}
             </p>
             <div class="sheet-actions">

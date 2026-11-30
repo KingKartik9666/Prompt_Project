@@ -210,9 +210,27 @@ fn ResultView() -> impl IntoView {
     // Each part reads only its own slice of the run, so a new event re-renders just what changed.
     let head_m = Memo::new(move |_| run.with(|r| (r.question.clone(), r.level.clone(), r.route.clone())));
     let verdict_m = Memo::new(move |_| {
-        run.with(|r| (r.error.clone(), r.final_msg.clone(), r.verification.clone(), r.repaired.clone(), r.running, r.notice.clone()))
+        run.with(|r| {
+            (
+                r.error.clone(),
+                r.final_msg.clone(),
+                r.verification.clone(),
+                r.repaired.clone(),
+                r.running,
+                r.notice.clone(),
+                r.explanation.is_some(),
+                r.verify_attempt,
+            )
+        })
     });
     let expl_m = Memo::new(move |_| run.with(|r| r.explanation.clone()));
+    // A correction replaces the explanation within the same run: start it from its first step, as
+    // the old index means nothing in the new text (and may be past its end). The memo only notifies
+    // when the explanation itself changes, so other events keep the chosen step.
+    Effect::new(move |_| {
+        expl_m.track();
+        step.set(0);
+    });
     let algo_m = Memo::new(move |_| run.with(|r| r.algo.clone()));
     let practice_m = Memo::new(move |_| run.with(|r| r.practice.clone()));
     let footer_m = Memo::new(move |_| run.with(|r| (r.running, r.models.clone(), r.seconds)));
@@ -243,7 +261,7 @@ fn ResultView() -> impl IntoView {
     };
 
     let verdict = move || {
-        let (error, final_msg, verification, repaired, running, notice) = verdict_m.get();
+        let (error, final_msg, verification, repaired, running, notice, has_explanation, attempt) = verdict_m.get();
         if let Some(e) = error {
             return view! { <div class="verdict" data-kind="error"><h2>"Something went wrong"</h2><p>{e}</p></div> }.into_any();
         }
@@ -251,13 +269,20 @@ fn ResultView() -> impl IntoView {
             return view! { <div class="verdict" data-kind="info"><h2>"Not a quantum-algorithm question"</h2><p>{f}</p></div> }.into_any();
         }
         let Some(v) = verification else {
-            // Retry and fallback notices (e.g. "model busy; retrying in 10s") show here, where they are seen.
-            let msg = match (running, notice) {
-                (true, Some(n)) => n,
-                (true, None) => "Checking will start once the explanation arrives.".to_string(),
-                _ => String::new(),
+            // No verdict yet: say which part is under way.
+            let (title, msg) = match (&repaired, running) {
+                (Some(m), true) => (
+                    "Correcting the explanation",
+                    format!("The simulator found: {}. The explanation has been sent back once with the correct result and will be checked again.", m.join("; ")),
+                ),
+                (None, true) if has_explanation => ("Checking the numbers", "The simulator is recomputing the final probabilities.".to_string()),
+                (_, true) => ("Waiting for the explanation", "Checking will start once the explanation arrives.".to_string()),
+                _ => ("Waiting for the explanation", String::new()),
             };
-            return view! { <div class="verdict" data-kind="pending"><h2>"Waiting for the explanation"</h2><p>{msg}</p></div> }.into_any();
+            // Retry and fallback notices (e.g. "model busy; retrying in 10s") show here too, where they
+            // are seen, in addition to the state line (a stale notice must not hide a newer state).
+            let notice = notice.filter(|_| running).map(|n| view! { <p>{n}</p> });
+            return view! { <div class="verdict" data-kind="pending"><h2>{title}</h2><p>{msg}</p>{notice}</div> }.into_any();
         };
         match v.get("ok").and_then(Value::as_bool) {
             None => view! {
@@ -270,13 +295,19 @@ fn ResultView() -> impl IntoView {
             Some(ok) => {
                 let truth = probs(v.get("truth"));
                 let claimed = probs(v.get("claimed"));
+                let mismatches = || v.get("mismatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+                // The first attempt's failure is followed at once by the correction, so it is never the
+                // final word: "even after one correction" is said only about the corrected attempt.
+                let correcting = !ok && attempt == 0 && running;
                 let (title, body) = match (ok, repaired) {
                     (true, None) => ("Verified by the simulator".to_string(), "Every final probability in the explanation matches the simulation within 0.02.".to_string()),
                     (true, Some(m)) => ("Corrected, then verified".to_string(), format!("The first explanation was wrong ({}). It was sent back once with the simulator's result and now matches.", m.join("; "))),
-                    (false, _) => ("The numbers do not match".to_string(), format!("Even after one correction: {}. Trust the simulated column.", v.get("mismatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default())),
+                    (false, _) if correcting => ("Checking found a mistake".to_string(), format!("Correcting it: {}.", mismatches())),
+                    (false, _) if attempt == 0 => ("The numbers do not match".to_string(), format!("{}. Trust the simulated column.", mismatches())),
+                    (false, _) => ("The numbers do not match".to_string(), format!("Even after one correction: {}. Trust the simulated column.", mismatches())),
                 };
                 view! {
-                    <div class="verdict" data-kind=if ok { "ok" } else { "bad" }>
+                    <div class="verdict" data-kind=if ok { "ok" } else if correcting { "pending" } else { "bad" }>
                         <h2 role="status">{title}</h2>
                         <p>{body}</p>
                         <Compare claimed=claimed truth=truth />
@@ -292,9 +323,15 @@ fn ResultView() -> impl IntoView {
             return view! { <div class="steps loading" aria-busy="true"><div class="skel"></div><div class="skel"></div><div class="skel short"></div></div> }.into_any();
         };
         if let Value::String(raw) = &e {
-            return view! { <div class="steps"><p class="detail">{raw.clone()}</p></div> }.into_any();
+            return view! { <div class="steps"><p class="detail raw">{raw.clone()}</p></div> }.into_any();
         }
         let steps: Vec<Value> = e.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+        if steps.is_empty() {
+            // The model answered in JSON but not in the explainer's shape (no steps): show everything it
+            // wrote rather than an empty card with a "1 of 0" counter.
+            let raw = serde_json::to_string_pretty(&e).unwrap_or_default();
+            return view! { <div class="steps"><p class="detail raw">{raw}</p></div> }.into_any();
+        }
         let total = steps.len();
         let goal = text(&e, "goal");
         let final_result = text(&e, "final_result");

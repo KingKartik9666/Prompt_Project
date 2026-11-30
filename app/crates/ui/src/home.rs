@@ -131,7 +131,9 @@ fn build_hero(states: &[Vec<f64>]) {
         }
     }
     // Captions: each one is visible during its state's hold and cross-fades at the morph midpoints.
-    let Ok(caps) = stage.query_selector_all(".hero-cap") else { return };
+    // Only the ones in the window: the static copy in `.hero-steps` (reduced motion) is not scrubbed,
+    // and counting it would index past the three morphs.
+    let Ok(caps) = stage.query_selector_all(".hero-caps > .hero-cap") else { return };
     let mids: Vec<f64> = MORPHS.iter().map(|(a, b)| (a + b) / 2.0).collect();
     // Sequential, not overlapping: the old caption is gone before the new one rises (no double text).
     let (near, far) = (0.004, 0.04);
@@ -215,12 +217,41 @@ pub fn on_resize() {
 
 fn clear_motion() {
     MOTION.with_borrow_mut(|m| *m = Motion::default());
+    set_bar_on_neg(false);
+}
+
+/// The title bar draws in difference blend, which keeps it legible over the dark ground, the lime
+/// block and the paper close, but no colour can reach a readable contrast in difference over the
+/// coral block (it sits at mid luminance). While that block covers the bar's text line (its
+/// vertical middle), `.app[data-bar="on-neg"]` switches the bar to plain dark ink (app.css).
+fn sync_bar(stage: &HtmlElement) {
+    let Some(app) = stage.parent_element() else { return };
+    let mid = app.query_selector(".titlebar").ok().flatten().map(|b| {
+        let r = b.get_bounding_client_rect();
+        (r.top() + r.bottom()) / 2.0
+    });
+    let under = mid.is_some_and(|mid| {
+        stage.query_selector(".field.f3").ok().flatten().is_some_and(|f| {
+            let r = f.get_bounding_client_rect();
+            r.top() < mid && r.bottom() > mid
+        })
+    });
+    set_bar_on_neg(under);
+}
+
+/// Written only when it changes, not on every scroll event.
+fn set_bar_on_neg(on: bool) {
+    let Some(app) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".app").ok().flatten()) else { return };
+    if app.has_attribute("data-bar") != on {
+        let _ = if on { app.set_attribute("data-bar", "on-neg") } else { app.remove_attribute("data-bar") };
+    }
 }
 
 /// Scroll or resize while Home is shown: new targets; the frame loop springs toward them.
 pub fn on_scroll() {
     if let Some(stage) = stage() {
         retarget(&stage, false);
+        sync_bar(&stage);
     }
 }
 
@@ -338,6 +369,24 @@ pub fn Home() -> impl IntoView {
             }
         })
         .collect_view();
+    // The same four held states, laid out flat for reduced motion (app.css shows them only then):
+    // the window's clip cuts off every caption inside it, so without this the steps never appear.
+    let steps = grover
+        .steps
+        .iter()
+        .take(4)
+        .enumerate()
+        .map(|(k, s)| {
+            view! {
+                <li class="hero-cap">
+                    <p class="hero-cap-step">{format!("Step {} of 4", k + 1)}</p>
+                    <p class="hero-cap-title">{s.title.clone()}</p>
+                    <p class="hero-cap-ket ket">{s.ket.clone()}</p>
+                    <p class="hero-cap-detail">{s.detail.clone()}</p>
+                </li>
+            }
+        })
+        .collect_view();
     let showcase_trace = Signal::stored(qcore::trace(&Algo::Grover2 { marked: 1 }));
 
     // After mount: build the hero morph, collect every scrubbed animation, sync to the scroll position.
@@ -373,6 +422,10 @@ pub fn Home() -> impl IntoView {
                         "Quantum Explainer teaches the Bell state, Deutsch–Jozsa and Grover search step by step. A simulator built into the app recomputes each answer's final probabilities before you read them."
                     </p>
                     <button class="btn primary hero-cta" data-scrub="hero" on:click=move |_| app.go(Screen::Tutor)>"Ask a question"</button>
+                </div>
+                <div class="hero-steps">
+                    <p class="hero-over">"Grover search · two qubits · looking for |01⟩"</p>
+                    <ol>{steps}</ol>
                 </div>
             </section>
 

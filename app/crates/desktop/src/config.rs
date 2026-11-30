@@ -4,7 +4,8 @@
 //! Keys: Windows Credential Manager (service `QuantumExplainer`, account `<provider>_api_key`;
 //! Gemini keeps `gemini_api_key`, so keys saved by earlier versions still work) → the provider's
 //! environment variable (e.g. `ANTHROPIC_API_KEY`) → a `.env` file in the executable's folder or
-//! any parent (developer convenience, same as the prototype).
+//! any parent folder below the drive root (developer convenience, same as the prototype). The
+//! working directory is never searched.
 //!
 //! Choices: `%LOCALAPPDATA%\QuantumExplainer\settings.json` holds the active provider and the
 //! model chosen per provider. It never contains a key.
@@ -65,24 +66,20 @@ pub fn write_stored(s: &Stored) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("Could not save settings: {e}"))
 }
 
+/// The `.env` fallback: the first readable `.env` in the executable's folder or a parent of it.
+/// The working directory is not searched: starting the exe from a terminal inside another
+/// project must not quietly pick up (and bill) that project's keys.
 fn dotenv() -> Vec<(String, String)> {
-    let mut starts: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            starts.push(d.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    for start in starts {
-        for dir in start.ancestors() {
-            if let Some(v) = read_env_file(&dir.join(".env")) {
-                return v;
-            }
-        }
-    }
-    Vec::new()
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    exe.parent()
+        .and_then(|start| env_dirs(start).find_map(|dir| read_env_file(&dir.join(".env"))))
+        .unwrap_or_default()
+}
+
+/// `start` and its parents, without the drive root: a root such as `K:\` on a data drive is
+/// often writable by every local account, so a `.env` planted there must not be read.
+fn env_dirs(start: &Path) -> impl Iterator<Item = &Path> {
+    start.ancestors().filter(|dir| dir.parent().is_some())
 }
 
 fn read_env_file(p: &Path) -> Option<Vec<(String, String)>> {
@@ -139,25 +136,27 @@ impl Config {
     }
 
     /// The model for a provider: the learner's choice, else (Gemini) GEMINI_MODEL, else the default.
+    /// Ids from settings.json, the environment or .env pass the same check as a model chosen in
+    /// the UI (they end up in the Gemini URL path); one that fails is skipped.
     pub fn model(&self, preset: &Preset) -> String {
-        if let Some(m) = self.stored.models.get(preset.id).filter(|m| !m.trim().is_empty()) {
+        if let Some(m) = self.stored.models.get(preset.id).filter(|m| check_model_id(m).is_ok()) {
             return m.clone();
         }
         if preset.kind == Kind::Gemini {
-            if let Some(m) = self.lookup("GEMINI_MODEL") {
+            if let Some(m) = self.lookup("GEMINI_MODEL").filter(|m| check_model_id(m).is_ok()) {
                 return m;
             }
         }
         preset.default_model.to_string()
     }
 
-    /// Gemini's fallback chain (GEMINI_FALLBACKS, comma-separated).
+    /// Gemini's fallback chain (GEMINI_FALLBACKS, comma-separated; invalid ids are skipped).
     pub fn fallbacks(&self) -> Vec<String> {
         self.lookup("GEMINI_FALLBACKS")
             .unwrap_or_else(|| DEFAULT_FALLBACKS.into())
             .split(',')
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| check_model_id(s).is_ok())
             .collect()
     }
 
@@ -269,6 +268,47 @@ mod tests {
         for bad in ["", "a b", "../x", "x?y", "x#y"] {
             assert!(check_model_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dotenv_searches_parents_but_not_the_drive_root() {
+        let dirs: Vec<&Path> = env_dirs(Path::new(r"K:\Prompt\app\target\release")).collect();
+        assert_eq!(dirs.last(), Some(&Path::new(r"K:\Prompt")));
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(env_dirs(Path::new(r"K:\")).count(), 0);
+        // The first .env above the exe folder wins (here two levels up).
+        let base = std::env::temp_dir().join(format!("qe-dotenv-test-{}", std::process::id()));
+        let exe_dir = base.join("app").join("target");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(base.join(".env"), "# comment\nGEMINI_MODEL = \"from-test\"\n").unwrap();
+        let found = env_dirs(&exe_dir).find_map(|d| read_env_file(&d.join(".env")));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(found, Some(vec![("GEMINI_MODEL".to_string(), "from-test".to_string())]));
+    }
+
+    #[test]
+    fn model_ids_from_env_and_settings_are_checked() {
+        // GEMINI_MODEL / GEMINI_FALLBACKS end up in the Gemini URL path, like a model chosen in the UI.
+        let gemini = llm::default_preset();
+        let c = Config {
+            stored: Stored::default(),
+            env: vec![
+                ("GEMINI_MODEL".into(), "x?y".into()),
+                ("GEMINI_FALLBACKS".into(), "gemini-ok-1, bad model, ../x,gemini-ok-2".into()),
+            ],
+        };
+        // A real environment variable would win over the .env values used here.
+        if std::env::var_os("GEMINI_MODEL").is_none() {
+            assert_eq!(c.model(gemini), DEFAULT_GEMINI_MODEL);
+        }
+        if std::env::var_os("GEMINI_FALLBACKS").is_none() {
+            assert_eq!(c.fallbacks(), vec!["gemini-ok-1", "gemini-ok-2"]);
+        }
+        // A hand-edited settings.json is checked too.
+        let openai = llm::preset("openai").unwrap();
+        let mut c = Config { stored: Stored::default(), env: Vec::new() };
+        c.stored.models.insert("openai".into(), "x#y".into());
+        assert_eq!(c.model(openai), openai.default_model);
     }
 
     #[test]

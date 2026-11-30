@@ -30,11 +30,16 @@ target, plus LLVM-MinGW (`winget install MartinStorsjo.LLVM-MinGW.MSVCRT`). `was
 Its version must equal the `wasm-bindgen` crate version pinned in `crates/ui/Cargo.toml`.
 
 ```powershell
-.\build.ps1          # release: target\release\QuantumExplainer.exe
+.\build.ps1          # release: target\release\QuantumExplainer.exe + WebView2Loader.dll
 .\build.ps1 -Dev     # debug build (WebView devtools enabled)
 .\build.ps1 -Run     # build and start
 cargo +stable-x86_64-pc-windows-gnullvm test -p qcore -p desktop   # unit tests
 ```
+
+The app ships as two files that must stay in the same folder: `QuantumExplainer.exe` and
+`WebView2Loader.dll`. The gnullvm build loads Microsoft's WebView2 loader dynamically, so
+`build.ps1` copies the x64 loader from the locked `webview2-com-sys` crate next to the exe. With
+`CARGO_TARGET_DIR` set, both files land in that folder instead of `target\`.
 
 ## Key handling
 

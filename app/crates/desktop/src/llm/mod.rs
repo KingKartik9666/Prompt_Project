@@ -224,8 +224,9 @@ pub enum Detected {
 /// `sk-or-` openrouter.ai/docs/api/reference/authentication; `AIza` the example key on
 /// docs.cloud.google.com/docs/authentication/api-keys; `gsk_` console.groq.com/docs/
 /// production-readiness/security-onboarding (example key); `xai-` docs.x.ai/developers/
-/// rest-api-reference/management/auth (example key). Detection only routes a key; it never
-/// rejects one, and an explicit provider from the UI always wins.
+/// rest-api-reference/management/auth (example key). Detection never rejects a key on its own:
+/// an explicit provider from the UI decides for shared and unknown prefixes, but a choice that
+/// contradicts one of these prefixes is refused before the key is sent (`key_provider` in main.rs).
 pub fn detect_provider(key: &str) -> Detected {
     let key = key.trim();
     let table: [(&str, &str); 5] = [
@@ -258,10 +259,15 @@ pub fn scrub(text: &str, key: &str) -> String {
 
 /// HTTP agent shared by every provider: the OS TLS stack (SChannel) with the OS certificate store,
 /// and HTTP error statuses returned as values so the caller can read the error body.
+/// Redirects are never followed: ureq strips only `Authorization` on a cross-host redirect, so
+/// `x-api-key` / `x-goog-api-key` would travel to whatever host a `Location` names (even over
+/// http). No provider endpoint redirects, so a 3xx is reported as an error. https only, always.
 pub fn agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .http_status_as_error(false)
+        .max_redirects(0)
+        .https_only(true)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build();
     ureq::Agent::new_with_config(config)
@@ -283,12 +289,14 @@ pub fn read(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u
 }
 
 /// Short, single-line error message. Google, Anthropic and OpenAI-style APIs all put it at
-/// `error.message`; anything else is shown as-is, truncated.
-pub fn api_message(text: &str) -> String {
+/// `error.message`; anything else is shown as-is, truncated. The key is scrubbed first: once the
+/// text is cut, a key split by the cut could no longer be found and its first part would remain.
+pub fn api_message(text: &str, key: &str) -> String {
     let m = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(String::from))
         .unwrap_or_else(|| text.to_string());
+    let m = scrub(&m, key);
     let one_line = m.split_whitespace().collect::<Vec<_>>().join(" ");
     one_line.chars().take(140).collect()
 }
@@ -310,11 +318,12 @@ pub enum Outcome {
 
 /// Send one request with retries and the UI notices the Gemini client always had, for any provider.
 /// `send` performs one attempt; `unavailable` says whether an error means "this model is gone".
-/// `more_models` only changes the wording of the final notice.
+/// `more_models` only changes the wording of the final notice; `key` is scrubbed from messages.
 pub fn send_with_retries(
     label: &str,
     model: &str,
     more_models: bool,
+    key: &str,
     notice: &mut dyn FnMut(String),
     send: &mut dyn FnMut() -> (u16, String),
     unavailable: &dyn Fn(u16, &str) -> bool,
@@ -337,7 +346,7 @@ pub fn send_with_retries(
                 }
             }
         }
-        let msg = api_message(&text);
+        let msg = api_message(&text, key);
         last = if status == 0 { format!("network: {msg}") } else { format!("HTTP {status}: {msg}") };
         if unavailable(status, &text) {
             notice(format!("{model} unavailable ({last}); switching model"));
@@ -460,26 +469,26 @@ pub fn short_name(label: &str) -> &str {
     label.split(" (").next().unwrap_or(label)
 }
 
-/// Shared wording for a key check that got an HTTP answer.
-pub fn key_check_result(label: &str, status: u16, text: &str) -> Result<(), String> {
+/// Shared wording for a key check that got an HTTP answer (`key` is scrubbed from the body).
+pub fn key_check_result(label: &str, status: u16, text: &str, key: &str) -> Result<(), String> {
     let label = short_name(label);
     match status {
         200 => Ok(()),
         429 => Ok(()), // a valid key that is rate-limited right now
         401 | 403 => Err(format!("That key was rejected by {label} ({status}).")),
-        0 => Err(format!("Could not reach {label} to check the key ({}).", api_message(text))),
-        s => Err(format!("Could not check the key with {label} (HTTP {s}: {}).", api_message(text))),
+        0 => Err(format!("Could not reach {label} to check the key ({}).", api_message(text, key))),
+        s => Err(format!("Could not check the key with {label} (HTTP {s}: {}).", api_message(text, key))),
     }
 }
 
-/// Shared wording for a model-list request that did not return 200.
-pub fn list_error(label: &str, status: u16, text: &str) -> String {
+/// Shared wording for a model-list request that did not return 200 (`key` is scrubbed from the body).
+pub fn list_error(label: &str, status: u16, text: &str, key: &str) -> String {
     let label = short_name(label);
     match status {
         401 | 403 => format!("{label} rejected the saved key ({status}). Save a new key and try again."),
         429 => format!("{label} is rate-limiting this key right now (429). Try again in a minute."),
-        0 => format!("Could not reach {label} to load the model list ({}).", api_message(text)),
-        s => format!("Could not load the model list from {label} (HTTP {s}: {}).", api_message(text)),
+        0 => format!("Could not reach {label} to load the model list ({}).", api_message(text, key)),
+        s => format!("Could not load the model list from {label} (HTTP {s}: {}).", api_message(text, key)),
     }
 }
 
@@ -539,12 +548,45 @@ mod tests {
         assert!(!msg.contains("SECRET") && msg.ends_with("…wxyz"), "{msg}");
     }
 
+    /// No 8-character piece of `key` appears in `text`.
+    fn no_piece_of(key: &str, text: &str) -> bool {
+        let k: Vec<char> = key.chars().collect();
+        k.windows(8).all(|w| !text.contains(&w.iter().collect::<String>()))
+    }
+
+    #[test]
+    fn keys_are_scrubbed_before_the_message_is_shortened() {
+        // A key echoed late in an error, or one longer than the 140-character cut, must not
+        // survive in part.
+        let key = format!("sk-ant-api03-{}-wxyz", "0123456789abcdefghij".repeat(10));
+        let late = format!(r#"{{"error": {{"message": "{} invalid x-api-key {key}"}}}}"#, "filler ".repeat(14));
+        let long = format!(r#"{{"error": {{"message": "invalid x-api-key {key}"}}}}"#);
+        for body in [late, long] {
+            let shown = api_message(&body, &key);
+            assert!(no_piece_of(&key, &shown) && shown.contains("invalid x-api-key"), "{shown}");
+            // The same holds for the wording built on top of it.
+            let check = key_check_result("Anthropic (Claude)", 500, &body, &key).unwrap_err();
+            assert!(no_piece_of(&key, &check), "{check}");
+            assert!(no_piece_of(&key, &list_error("Anthropic (Claude)", 0, &body, &key)));
+        }
+        // A non-JSON body is scrubbed as well.
+        assert!(no_piece_of(&key, &api_message(&format!("bad key {key}"), &key)));
+    }
+
+    #[test]
+    fn agent_follows_no_redirects_and_only_https() {
+        // A redirect would carry x-api-key / x-goog-api-key to whatever host it names.
+        let a = agent(1);
+        assert_eq!(a.config().max_redirects(), 0);
+        assert!(a.config().https_only());
+    }
+
     #[test]
     fn key_check_wording() {
-        assert_eq!(key_check_result("Anthropic (Claude)", 401, ""), Err("That key was rejected by Anthropic (401).".into()));
+        assert_eq!(key_check_result("Anthropic (Claude)", 401, "", "k"), Err("That key was rejected by Anthropic (401).".into()));
         assert_eq!(short_name("Moonshot AI (Kimi)"), "Moonshot AI");
         assert_eq!(short_name("OpenAI"), "OpenAI");
-        assert!(key_check_result("X", 200, "").is_ok());
-        assert!(key_check_result("X", 429, "").is_ok());
+        assert!(key_check_result("X", 200, "", "k").is_ok());
+        assert!(key_check_result("X", 429, "", "k").is_ok());
     }
 }

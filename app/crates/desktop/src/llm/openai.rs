@@ -94,7 +94,7 @@ impl OpenAiCompat {
         let label = short_name(self.preset.label);
         let (agent, auth) = (&self.agent, format!("Bearer {}", self.key));
         let mut send = || read(agent.post(&url).header("Authorization", &auth).send_json(&body));
-        match send_with_retries(label, &self.model, false, notice, &mut send, &|_, _| false) {
+        match send_with_retries(label, &self.model, false, &self.key, notice, &mut send, &|_, _| false) {
             Outcome::Answer(v, secs) => {
                 let text = parse(&v, label)?;
                 // Routers (OpenRouter) report the model that actually served the request.
@@ -124,7 +124,7 @@ pub fn check_key(preset: &'static Preset, key: &str) -> Result<(), String> {
         let body = body(&probe, "Reply with OK.", preset.default_model);
         read(agent.post(format!("{}/chat/completions", preset.base)).header("Authorization", format!("Bearer {key}")).send_json(&body))
     };
-    key_check_result(preset.label, status, &text)
+    key_check_result(preset.label, status, &text, key)
 }
 
 /// Live model list from `GET {base}/models`.
@@ -138,7 +138,7 @@ pub fn list_models(preset: &'static Preset, key: &str) -> Result<Vec<String>, St
     }
     let (status, text) = get_models(&super::agent(30), preset, key);
     if status != 200 {
-        return Err(list_error(preset.label, status, &text));
+        return Err(list_error(preset.label, status, &text, key));
     }
     let v: Value = serde_json::from_str(&text).map_err(|_| format!("{label} sent an unreadable model list."))?;
     let ids = parse_model_ids(&v);
