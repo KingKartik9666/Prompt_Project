@@ -314,7 +314,10 @@ pub fn KeyForm(id: &'static str) -> impl IntoView {
                                 let sel = m == cur;
                                 // the value stays the bare id: it is what set_provider receives
                                 let label = if sel { format!("{m} (current)") } else { m.clone() };
-                                view! { <option value=m.clone() selected=sel>{label}</option> }
+                                // A property, not the attribute: it is written on every rebuild, so after
+                                // a switch only the option holding the model in use is selected (the
+                                // attribute only sets the default, which a user pick has overridden).
+                                view! { <option value=m.clone() prop:selected=sel>{label}</option> }
                             })
                             .collect_view();
                         view! {

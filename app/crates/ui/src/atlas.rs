@@ -312,6 +312,15 @@ pub fn Atlas() -> impl IntoView {
         .iter()
         .map(|s| {
             let sid = s.id.clone();
+            // During a search a section with no matching page is left out, like any filtered list,
+            // instead of showing its heading over an empty grid.
+            let visible = {
+                let sid = sid.clone();
+                move || {
+                    let q = query.get();
+                    q.trim().is_empty() || c.topics.iter().any(|t| t.section == sid && matches(t, &q))
+                }
+            };
             let cards = move || {
                 let q = query.get();
                 c.topics
@@ -329,18 +338,22 @@ pub fn Atlas() -> impl IntoView {
                     })
                     .collect_view()
             };
+            // Unfiltered count: the "being written" note is for the full list only (a section with no
+            // pages matches no search, so it is hidden whenever there is a query).
             let count = c.topics.iter().filter(|t| t.section == s.id).count();
             view! {
-                <section class="a-section" data-reveal>
-                    <header class="a-section-head">
-                        <h2>{s.title.clone()}</h2>
-                        <p>{s.blurb.clone()}</p>
-                    </header>
-                    <div class="a-cards">
-                        {cards}
-                        {(count == 0).then(|| view! { <p class="a-soon">"Pages for this section are being written."</p> })}
-                    </div>
-                </section>
+                <Show when=visible>
+                    <section class="a-section" data-reveal>
+                        <header class="a-section-head">
+                            <h2>{s.title.clone()}</h2>
+                            <p>{s.blurb.clone()}</p>
+                        </header>
+                        <div class="a-cards">
+                            {cards.clone()}
+                            {(count == 0).then(|| view! { <p class="a-soon">"Pages for this section are being written."</p> })}
+                        </div>
+                    </section>
+                </Show>
             }
         })
         .collect_view();

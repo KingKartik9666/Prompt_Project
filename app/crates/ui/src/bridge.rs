@@ -50,8 +50,9 @@ pub fn reduced_motion() -> bool {
 /// Only the short fade between the old and new snapshots runs inside the transition: while one runs,
 /// Chromium sends every click and wheel to <html>. The slow rise-in of the new screen runs on the
 /// live element instead (app.css, `:root[data-nav]`), so it stays clickable and scrollable. The
-/// attribute flips between "a" and "b" on every change, which restarts that animation even when
-/// Leptos rebuilds the screen in place (one topic page to another keeps its <article>).
+/// attribute flips between "a" and "b" on every change, so the keyframe name changes and the entrance
+/// restarts even if Leptos ever reuses the screen element. Today every navigation, topic to topic
+/// included, builds a new screen root, so the flip is a safeguard.
 pub fn view_transition(update: impl FnOnce() + 'static) {
     let doc = web_sys::window().and_then(|w| w.document()).expect("document");
     let start = js_sys::Reflect::get(&doc, &"startViewTransition".into()).ok().filter(|f| f.is_function());

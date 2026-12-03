@@ -455,13 +455,20 @@ pub fn check_key(preset: &'static Preset, key: &str) -> Result<(), String> {
 }
 
 /// Live model list for a provider, sorted. Errors are human-readable and key-free.
+/// Only ids the host would accept when saving the choice are offered.
 pub fn list_models(preset: &'static Preset, key: &str) -> Result<Vec<String>, String> {
     let r = match preset.kind {
         Kind::Gemini => gemini::list_models(key),
         Kind::Anthropic => anthropic::list_models(preset, key),
         Kind::OpenAi => openai::list_models(preset, key),
     };
-    r.map_err(|e| scrub(&e, key))
+    r.map(keep_valid_model_ids).map_err(|e| scrub(&e, key))
+}
+
+/// Drops ids that `config::check_model_id` would refuse in `set_active`, so the UI never offers a
+/// model that picking would only turn into an error. Order is kept.
+fn keep_valid_model_ids(ids: Vec<String>) -> Vec<String> {
+    ids.into_iter().filter(|m| crate::config::check_model_id(m).is_ok()).collect()
 }
 
 /// Provider name for messages: the label without its parenthesised detail ("Anthropic (Claude)" → "Anthropic").
@@ -579,6 +586,15 @@ mod tests {
         let a = agent(1);
         assert_eq!(a.config().max_redirects(), 0);
         assert!(a.config().https_only());
+    }
+
+    #[test]
+    fn model_list_offers_only_ids_the_host_accepts() {
+        let ids = ["gemini-3.5-flash-lite", "bad id with space", "models/x", "", "a..b", "MiniMaxAI/MiniMax-M3.1-Flash"];
+        let kept = keep_valid_model_ids(ids.iter().map(|s| s.to_string()).collect());
+        assert_eq!(kept, ["gemini-3.5-flash-lite", "models/x", "MiniMaxAI/MiniMax-M3.1-Flash"]);
+        // Everything kept would be accepted by set_active.
+        assert!(kept.iter().all(|m| crate::config::check_model_id(m).is_ok()));
     }
 
     #[test]

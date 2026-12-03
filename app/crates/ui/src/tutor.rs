@@ -15,6 +15,9 @@ const EXAMPLES: [&str; 5] = [
     "Grover algorithm kaise kaam karta hai? simple mein samjhao",
 ];
 
+/// Longest question the box accepts. The host refuses longer ones (MAX_QUESTION_CHARS in desktop).
+const MAX_QUESTION: usize = 2000;
+
 fn text(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
@@ -32,6 +35,9 @@ pub fn Tutor() -> impl IntoView {
     let level = RwSignal::new("beginner");
     let run = app.run;
     let run_id = Memo::new(move |_| run.with(|r| r.id));
+    // maxlength cuts a longer paste without a word, and the box shows only a few lines, so the cut
+    // would go unseen. Same UTF-16 count as maxlength, so the note and the limit always agree.
+    let at_limit = Memo::new(move |_| question.with(|q| q.encode_utf16().count() >= MAX_QUESTION));
 
     let can_ask = move || {
         app.status.with(|s| s.has_key) && !question.with(|q| q.trim().is_empty()) && !run.with(|r| r.running)
@@ -41,6 +47,18 @@ pub fn Tutor() -> impl IntoView {
             app.ask(question.get_untracked().trim().to_string(), level.get_untracked());
         }
     };
+    // The inline key box opens only when there is no key. Once open, it stays while its own work is
+    // under way or has something to say: a save being checked (keeps the pasted key mounted), the
+    // "just saved" confirmation, a key error, or a failed model switch, Use or Remove. Status is
+    // shared with the Settings sheet, so these flags alone must never open it for someone who
+    // already has a key. The next clean status event, or leaving the Tutor, closes it again.
+    let show_connect = Memo::new(move |open: Option<&bool>| {
+        app.status.with(|s| {
+            (s.known && !s.has_key)
+                || (open.copied().unwrap_or(false)
+                    && (s.just_saved || s.checking || s.key_error.is_some() || s.settings_error.is_some()))
+        })
+    });
 
     view! {
         <section class="screen tutor" aria-labelledby="tutor-title">
@@ -59,6 +77,9 @@ pub fn Tutor() -> impl IntoView {
                     <textarea
                         id="q"
                         rows="3"
+                        // The host refuses longer questions (MAX_QUESTION_CHARS); maxlength counts
+                        // UTF-16 units, so it is never looser than the host's character count.
+                        maxlength=MAX_QUESTION.to_string()
                         placeholder="Why does Grover need only one query for four items?"
                         prop:value=move || question.get()
                         on:input=move |e| question.set(event_target_value(&e))
@@ -69,6 +90,18 @@ pub fn Tutor() -> impl IntoView {
                             }
                         }
                     ></textarea>
+                    // Always in the DOM (a live region is only announced reliably if it exists before
+                    // its text changes); below the limit it is empty and visually hidden, so it takes
+                    // no grid row and the form looks as before.
+                    <p class="hint-line" role="status" class:vh=move || !at_limit.get()>
+                        {move || {
+                            if at_limit.get() {
+                                format!("That is the {MAX_QUESTION}-character limit; anything past it was not added.")
+                            } else {
+                                String::new()
+                            }
+                        }}
+                    </p>
                     <div class="ask-row">
                         <div class="segs small" role="group" aria-label="Level">
                             {["beginner", "intermediate"]
@@ -93,7 +126,7 @@ pub fn Tutor() -> impl IntoView {
                     </div>
                 </form>
                 // First run on a new PC: connect a key right here, no settings hunt.
-                <Show when=move || app.status.with(|s| (s.known && !s.has_key) || s.just_saved)>
+                <Show when=move || show_connect.get()>
                     <section class="connect" aria-labelledby="connect-title">
                         <h2 id="connect-title">"Connect an AI provider"</h2>
                         <KeyForm id="key-inline" />
@@ -250,7 +283,8 @@ fn ResultView() -> impl IntoView {
             tags.push(format!("asked in {l}"));
         }
         if route.get("injection_attempt").and_then(Value::as_bool) == Some(true) {
-            tags.push("instructions in the question were ignored".into());
+            // Shown only: nothing logs this flag or acts on it, so the tag must not claim more.
+            tags.push("flagged: the question tried to instruct the tutor".into());
         }
         view! {
             <header class="q-head">

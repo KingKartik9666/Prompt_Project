@@ -473,7 +473,7 @@ pub fn Home() -> impl IntoView {
                     <h2 class="field-phrase" data-reveal>"Your level, your words."</h2>
                 </div>
                 <div class="field f3">
-                    <p class="field-text" data-reveal>"Shor or teleportation still get an explanation, clearly marked unverified. Off-topic questions and instructions hidden in a question are turned away."</p>
+                    <p class="field-text" data-reveal>"Shor or teleportation still get an explanation, clearly marked unverified. Off-topic questions are turned away; a question that tries to instruct the tutor is flagged."</p>
                     <h2 class="field-phrase" data-reveal>"Honest about limits."</h2>
                 </div>
             </section>

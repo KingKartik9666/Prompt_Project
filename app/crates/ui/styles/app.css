@@ -35,7 +35,8 @@
 
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-soft: cubic-bezier(0.45, 0, 0.55, 1); /* gentle in-out for scrubbed moves: no steep middle */
-  /* Home + screen-change motion (user request, 25 Nov 2026): speed −60% → every duration and delay × 2.5. */
+  /* Home + screen-change motion (user request, 25 Nov 2026): speed −60% → every duration and delay × 2.5.
+     One exception: the 220 ms exit fade of a screen change, which blocks input while it runs (see ::view-transition-old). */
   --slow: 2.5;
   --hero-pin: 7.5; /* screens of scrolling the Home hero stays pinned for */
   --spring: linear(0, 0.006, 0.025 2.8%, 0.101 6.1%, 0.539 18.9%, 0.721 25.3%, 0.849 31.5%, 0.937 38.1%, 0.968 41.8%, 0.991 45.7%, 1.006 50.1%, 1.015 55%, 1.017 63.9%, 1.001 85.4%, 1);
@@ -61,18 +62,19 @@ p { text-wrap: pretty; }
 .ket { font-family: var(--math); font-variant-numeric: tabular-nums; }
 
 /* ───────── shell ─────────
-   The title bar is not a separate band: it floats over the page, which runs to the top of the window.
-   At rest it is fully transparent on the same ground as the page; once content scrolls under it, a
-   translucent material fades in (scroll-driven, on the compositor), Apple-style "scroll edge". */
+   The title bar is not a separate band: it floats over the page, which runs to the top of the window, with
+   no background at all. Its contents blend with whatever is under them (see .titlebar). The --page scroll
+   timeline declared here and on .stage is not used by any animation at present. */
 .app { position: relative; height: 100dvh; timeline-scope: --page; background: var(--bg); }
 .titlebar {
   view-transition-name: titlebar;
   position: absolute; inset: 0 0 auto; z-index: 20; height: var(--bar-h);
   display: flex; align-items: center; gap: 4px; padding-inline: 14px 0;
   font: 500 14px/1 var(--display); user-select: none;
-  /* No band, tint, blur or line at all: the bar is fully transparent everywhere. To stay legible over
-     any section (dark ground, lime and coral blocks, the paper close), its contents are drawn in
-     difference blend against the page: light over dark, dark over light. */
+  /* No band, tint, blur or line at all: the bar is fully transparent everywhere. Its contents are drawn
+     in difference blend against the page (light over dark, dark over light), which keeps them legible over
+     the dark ground, the lime block and the paper close. Not over the mid-luminance coral block: there
+     home.rs sets .app[data-bar="on-neg"] and the bar switches to plain dark ink (rule after .win). */
   background: transparent; mix-blend-mode: difference;
 }
 .wordmark { display: flex; align-items: center; gap: 10px; border: 0; background: none; padding: 6px 10px 6px 4px; font-weight: 700; letter-spacing: -0.01em; }
@@ -95,6 +97,26 @@ p { text-wrap: pretty; }
   &:hover { background: color-mix(in oklch, var(--ink) 9%, transparent); color: var(--ink); }
   &.win-close:hover { background: oklch(0.58 0.21 27); color: white; }
 }
+/* Coral block under the bar's text line (flag set by home.rs): normal blend, dark ink on everything.
+   The blend mode cannot be interpolated, so the switch is one frame, and the ink switches with it in both
+   directions: the links get their ink from -webkit-text-fill-color, which the links' 160 ms colour fade
+   does not cover (a fade either way would be drawn in the wrong blend mode for a few frames and wash out).
+   Lime is gone here, so the current link and "Add AI key" are also underlined, and the focus ring is ink. */
+.app[data-bar="on-neg"] .titlebar {
+  mix-blend-mode: normal; color: var(--neg-ink);
+  & .mark { stroke: currentColor; }
+  & .mark circle { fill: currentColor; }
+  & :focus-visible { outline-color: var(--neg-ink); }
+  & .nav-link { -webkit-text-fill-color: var(--neg-ink); text-decoration-color: var(--neg-ink); }
+  & .nav-link:hover { background: color-mix(in oklch, var(--neg-ink) 8%, transparent); }
+  & .nav-link[aria-current="page"] { background: color-mix(in oklch, var(--neg-ink) 10%, transparent); }
+  & .nav-link[aria-current="page"], & .key-btn[data-has-key="false"] {
+    text-decoration-line: underline; text-decoration-thickness: 1.5px; text-underline-offset: 4px;
+  }
+  & .win:not(.win-close:hover) { color: var(--neg-ink); }
+  & .win:not(.win-close):hover { background: color-mix(in oklch, var(--neg-ink) 9%, transparent); }
+}
+@media (forced-colors: active) { .app[data-bar="on-neg"] .titlebar .nav-link { -webkit-text-fill-color: currentColor; } }
 
 .stage {
   view-transition-name: stage; position: relative; /* offsetParent for Home's scroll measurements (home.rs) */
@@ -119,14 +141,33 @@ p { text-wrap: pretty; }
 /* app screens start below the floating title bar; Home runs underneath it */
 .stage > .screen { margin-top: var(--bar-h); }
 
-/* screen changes: a fade-out under a rise-in (ease-out, not the spring: at 2.5× its overshoot reads as drift).
-   Arriving on Home only fades, because the hero brings its own entrance; two stacked moves read as jitter. */
-::view-transition-old(stage) { animation: calc(220ms * var(--slow)) var(--ease-out) both vt-out; }
-::view-transition-new(stage) { animation: calc(640ms * var(--slow)) var(--ease-out) both vt-in; }
-:root:has(.stage[data-screen="home"])::view-transition-new(stage) { animation-name: vt-fade; }
+/* Screen changes: the old screen fades out over the new one as it rises in.
+   Only the short fade runs inside the view transition, because while one runs Chromium sends every click
+   and wheel to <html>. The old snapshot is stacked above the new one (z-index) so its fade shows; the new
+   snapshot is the live page and is not animated itself. The slow rise-in runs on the live screen element
+   instead, keyed by data-nav, which bridge.rs flips between "a" and "b" on <html> at every change: the
+   keyframe name changes with it, so the rise-in restarts even if Leptos keeps the element (one topic page
+   to another; today it builds a new one). Ease-out, not the spring: at 2.5× its overshoot reads as drift. Fill backwards only:
+   a translate held after the end would make the screen a containing block for fixed or sticky children.
+   Arriving on Home only fades, because the hero brings its own entrance; two stacked moves read as jitter.
+   Tutor and Lab also only fade: they are exactly one window tall, and a rise would briefly give .stage a
+   scroll range (a wheel then nudges the screen and it snaps back).
+   The exit fade is the one timed move not scaled by --slow: input is blocked for as long as it runs, so it
+   stays at 220 ms, and linear so the dissolve is spread over all of it. */
+::view-transition-old(stage) { z-index: 1; animation: 220ms linear both vt-out; }
+::view-transition-new(stage) { animation: none; }
 @keyframes vt-out { to { opacity: 0; scale: 0.985; } }
-@keyframes vt-in { from { opacity: 0; translate: 0 28px; } }
-@keyframes vt-fade { from { opacity: 0; } }
+@keyframes vt-in-a { from { opacity: 0; translate: 0 28px; } }
+@keyframes vt-in-b { from { opacity: 0; translate: 0 28px; } }
+@keyframes vt-fade-a { from { opacity: 0; } }
+@keyframes vt-fade-b { from { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  /* the screen root: .glow is its fixed sibling, which must not move */
+  :root[data-nav="a"] .stage > :not(.glow) { animation: calc(640ms * var(--slow)) var(--ease-out) backwards vt-in-a; }
+  :root[data-nav="b"] .stage > :not(.glow) { animation: calc(640ms * var(--slow)) var(--ease-out) backwards vt-in-b; }
+  :root[data-nav="a"] .stage > .home, :root[data-nav="a"] .stage > .screen { animation-name: vt-fade-a; }
+  :root[data-nav="b"] .stage > .home, :root[data-nav="b"] .stage > .screen { animation-name: vt-fade-b; }
+}
 
 /* ───────── buttons and controls ───────── */
 .btn {
@@ -240,6 +281,8 @@ input[type="password"] { min-height: auto; font-family: var(--display); letter-s
 .hero-cap-ket { font-size: clamp(19px, 1.6vw, 26px); color: color-mix(in oklch, var(--ink) 85%, transparent); }
 .hero-cap-detail { font-size: 17px; line-height: 1.5; color: var(--muted); }
 @media (prefers-reduced-motion: no-preference) { .hero-cap:not(:first-child) { opacity: 0; } }
+/* The same four steps as a static list after the stage (home.rs), for reduced motion only. */
+.hero-steps { display: none; }
 
 .hero-sub {
   grid-column: 1 / 6; grid-row: 3; align-self: end; margin-bottom: 8px; position: relative; z-index: 3;
@@ -269,6 +312,19 @@ input[type="password"] { min-height: auto; font-family: var(--display); letter-s
   62%, 100% { opacity: 1; translate: none; }
 }
 [data-reveal] { animation: reveal linear both; animation-timeline: view(); animation-range: cover 0% cover 100%; }
+/* A page's last revealed block never reaches the middle of the window (the page ends first), so on the
+   cover range it would stay part-faded at the end. Its range ends instead where it has fully entered plus
+   the page's 14vh bottom padding (.atlas, .tp), which is the end of the scroll at the latest: it settles
+   about as it comes fully into view. */
+/* That range is much shorter than the cover range, so the tail gets its own gentler keyframes that use most of
+   it (a smaller rise, eased over 82% instead of 46%): it still arrives slowly instead of popping in. */
+@keyframes reveal-tail {
+  0% { opacity: 0; translate: 0 24px; animation-timing-function: cubic-bezier(0.45, 0, 0.55, 1); }
+  82%, 100% { opacity: 1; translate: none; }
+}
+.a-section:last-child, .tp-next, .tp:not(:has(.tp-next)) .tp-blocks > :last-child {
+  animation-name: reveal-tail; animation-range: entry 0% entry calc(100% + 14vh);
+}
 
 .stairs {
   display: grid; grid-template-columns: var(--cols); column-gap: 16px; row-gap: 22vh;
@@ -335,11 +391,16 @@ input[type="password"] { min-height: auto; font-family: var(--display); letter-s
   background: var(--paper); color: var(--paper-ink); min-height: calc(var(--view-h) * 1.1);
   display: grid; grid-template-rows: 1fr auto; padding: 14vh var(--gutter) 40px;
   animation: block-open linear both; animation-timeline: view(); animation-range: entry 0% cover 40%;
+  view-timeline: --close block;
 }
 .close-head { font: 600 clamp(64px, 10vw, 190px)/0.86 var(--headline); text-transform: uppercase; max-width: 10ch; }
+/* Timed by the whole close block, not by the row: the row sits at the bottom of the last block, so its own
+   pass through the window ends long after the page does. The block's entry range ends when its top reaches
+   the top of the window, before the end of the scroll, so the row has settled by the time it comes into
+   view (it is on screen only for the last ~100px of scroll: a reveal squeezed into that would be a pop). */
 .close-row {
   display: flex; justify-content: space-between; align-items: end; gap: 32px; font-size: 20px; & p { max-width: 40ch; }
-  animation: reveal-late linear both; animation-timeline: view(); animation-range: entry 0% cover 60%;
+  animation: reveal-late linear both; animation-timeline: --close; animation-range: entry 0% entry 100%;
 }
 .close-actions { display: flex; gap: 12px; & .btn { min-height: 56px; padding: 0 28px; font-size: 16px; } }
 
@@ -542,7 +603,11 @@ input[type="password"] { min-height: auto; font-family: var(--display); letter-s
   .hero, .showcase { height: auto; }
   .hero-stage, .show-stage { position: relative; }
   .hero-media { clip-path: inset(var(--t) var(--r) var(--b) var(--l) round 28px); }
-  .hero-cap:not(:first-child) { display: none; }
+  /* the window's clip cuts off the in-window captions; the four held states are laid out flat below it */
+  .hero-caps { display: none; }
+  .hero-steps { display: block; padding: 6vh var(--gutter) 10vh; }
+  .hero-steps ol { list-style: none; margin: 28px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 32px; }
+  .hero-steps .hero-cap { grid-area: auto; align-content: start; }
 }
 
 /* visually hidden, still read by screen readers */
@@ -608,8 +673,15 @@ input[type="password"] { min-height: auto; font-family: var(--display); letter-s
 @keyframes mg-grow { to { stroke-dashoffset: 0; } }
 .mg-node[role="link"]:hover .mg-dot, .mg-node[role="link"]:focus-visible .mg-dot { fill: var(--accent); }
 .mg-node[role="link"]:focus-visible { outline: none; }
+/* keyboard focus also rings the halo and underlines the label, so it never looks like a hovered node
+   (the label's knockout stroke is thinned while focused: at 5px it bites scallops out of the underline) */
+.mg-node[role="link"]:focus-visible .mg-halo { stroke: var(--accent); stroke-width: 2; }
+.mg-node[role="link"]:focus-visible .mg-label { stroke-width: 2px; text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 5px; }
+@media (forced-colors: active) { .mg-node[role="link"]:focus-visible { outline: 2px solid Highlight; } }
 .mg-node { transition: opacity 400ms var(--ease-out); }
 .mg-node[data-dim="true"] { opacity: 0.18; }
+/* a dimmed node can still take focus (and be opened): light it fully while it has it, so the cue shows */
+.mg-node[role="link"]:focus-visible { opacity: 1; }
 
 .a-sections { display: grid; gap: 12vh; margin-top: 8vh; }
 .a-section-head { display: grid; gap: 8px; margin-bottom: 26px; max-width: 70ch;
